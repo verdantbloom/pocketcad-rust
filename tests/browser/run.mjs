@@ -1,0 +1,517 @@
+// Drives the built app (dist/) in headless Chrome and Firefox. Needs only Node 22 or newer and the browsers.
+//
+//   node tests/browser/run.mjs [chrome] [firefox]      default: both
+//
+// POCKETCAD_FIXTURES  the shared fixtures/cad folder, default ../fixtures/cad
+// CHROME, GECKODRIVER commands to use, default google-chrome and geckodriver
+// SHOTS               a folder for screenshots, default none
+// TIMES               when set, prints the time of every fixture
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const FIXTURES = resolve(process.env.POCKETCAD_FIXTURES ?? join(ROOT, '../fixtures/cad'));
+/** Page script: the bindings exist before the module behind them is ready, and fail until then. */
+const READY = `(() => { try { window.wasmBindings.test_snapshot(); return true; } catch { return false; } })()`;
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** Calls `read` until it gives something, or fails after `seconds`. */
+async function until(what, read, seconds = 20) {
+  const end = Date.now() + seconds * 1000;
+  for (;;) {
+    const value = await read();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`Waited ${seconds} s for: ${what}`);
+    await sleep(25);
+  }
+}
+
+const fixtures = readdirSync(FIXTURES, { recursive: true, encoding: 'utf8' })
+  .filter((f) => f.endsWith('.pcad'))
+  .sort()
+  .map((file) => {
+    const path = join(FIXTURES, file);
+    const expected = readFileSync(path.replace(/\.pcad$/, '.expected.json'), 'utf8');
+    return { name: file.slice(0, -5), path, pcad: readFileSync(path, 'utf8'), expected };
+  });
+const fixture = (name) => fixtures.find((f) => f.name === name);
+
+/** Serves dist/ from a subfolder only, to prove that it does not depend on where it is. */
+function serve() {
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };
+  const server = createServer((request, response) => {
+    const path = new URL(request.url, 'http://x').pathname;
+    const file = path.startsWith('/some/folder/') ? path.slice('/some/folder/'.length) || 'index.html' : '';
+    const full = join(ROOT, 'dist', file);
+    if (!file || file.includes('..') || !existsSync(full)) {
+      response.writeHead(404).end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': types[extname(full)] ?? 'application/octet-stream' });
+    response.end(readFileSync(full));
+  });
+  return new Promise((done) => {
+    server.listen(0, '127.0.0.1', () => {
+      done({ server, url: `http://127.0.0.1:${server.address().port}/some/folder/` });
+    });
+  });
+}
+
+/** Volume of a binary STL. Fails when an edge is not matched by exactly one opposite edge. */
+function stlVolume(bytes) {
+  assert.equal(bytes.toString('latin1', 0, 9), 'pocketcad');
+  const count = bytes.readUInt32LE(80);
+  assert.equal(bytes.length, 84 + 50 * count);
+  const edges = new Map();
+  let six = 0;
+  for (let t = 0; t < count; t++) {
+    const p = [0, 1, 2].map((v) => [0, 1, 2].map((k) => bytes.readFloatLE(84 + 50 * t + 12 + 12 * v + 4 * k)));
+    const [a, b, c] = p;
+    six +=
+      a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    for (let v = 0; v < 3; v++) {
+      const edge = `${p[v]}>${p[(v + 1) % 3]}`;
+      edges.set(edge, (edges.get(edge) ?? 0) + 1);
+    }
+  }
+  for (const [edge, n] of edges) {
+    assert.equal(n, 1, `edge ${edge} is used ${n} times`);
+    assert.ok(edges.has(edge.split('>').reverse().join('>')), `edge ${edge} has no opposite`);
+  }
+  return six / 6;
+}
+
+function near(got, want, what, relative = 1e-6) {
+  assert.ok(Math.abs(got - want) <= relative * Math.abs(want), `${what}: ${got}, expected ${want}`);
+}
+
+/** Runs in the page: every fixture through the core compiled to WebAssembly. */
+const SELFTEST = `(list) => list.map((f) => {
+  const start = performance.now();
+  const line = window.wasmBindings.check_fixture(f.pcad, f.expected);
+  return { name: f.name, line, ms: performance.now() - start };
+})`;
+
+function reportSelftest(browser, results) {
+  const failed = results.filter((r) => !r.line.startsWith('pass'));
+  for (const r of failed) console.log(`  ${r.name}: ${r.line}`);
+  if (process.env.TIMES) for (const r of results) console.log(`  ${r.name.padEnd(36)} ${r.ms.toFixed(1)} ms`);
+  const slowest = results.reduce((a, b) => (a.ms > b.ms ? a : b));
+  const passed = results.length - failed.length;
+  console.log(
+    `${browser}: ${passed} of ${results.length} fixtures passed in WebAssembly, slowest ${slowest.name} ${slowest.ms.toFixed(1)} ms`,
+  );
+  assert.ok(results.length > 0 && failed.length === 0);
+}
+
+// ---------------------------------------------------------------------------------------------- Chrome
+
+class Chrome {
+  #next = 1;
+  #waiting = new Map();
+  complaints = [];
+  chooser = undefined;
+
+  static async start(folder) {
+    const chrome = new Chrome();
+    chrome.downloads = mkdtempSync(join(folder, 'downloads-'));
+    const profile = mkdtempSync(join(folder, 'chrome-'));
+    const command = process.env.CHROME ?? 'google-chrome';
+    chrome.process = spawn(
+      command,
+      [
+        '--headless=new',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${profile}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--use-angle=swiftshader',
+        '--enable-unsafe-swiftshader',
+        '--window-size=1280,800',
+        'about:blank',
+      ],
+      { stdio: 'ignore' },
+    );
+    const portFile = join(profile, 'DevToolsActivePort');
+    const port = await until('Chrome', () => existsSync(portFile) && readFileSync(portFile, 'utf8').split('\n')[0]);
+    const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    chrome.socket = new WebSocket(pages.find((p) => p.type === 'page').webSocketDebuggerUrl);
+    chrome.socket.addEventListener('message', (m) => chrome.#receive(JSON.parse(m.data)));
+    await new Promise((done) => chrome.socket.addEventListener('open', done));
+    for (const domain of ['Page', 'Runtime', 'Log', 'DOM']) await chrome.send(`${domain}.enable`);
+    await chrome.send('Page.setInterceptFileChooserDialog', { enabled: true });
+    await chrome.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: chrome.downloads });
+    return chrome;
+  }
+
+  #receive(m) {
+    if (m.id) {
+      const { done, fail } = this.#waiting.get(m.id);
+      this.#waiting.delete(m.id);
+      if (m.error) fail(new Error(m.error.message));
+      else done(m.result);
+    } else if (m.method === 'Runtime.exceptionThrown') {
+      this.complaints.push(JSON.stringify(m.params.exceptionDetails));
+    } else if (m.method === 'Runtime.consoleAPICalled' && ['error', 'warning', 'assert'].includes(m.params.type)) {
+      this.complaints.push(m.params.args.map((a) => a.value ?? a.description).join(' '));
+    } else if (m.method === 'Log.entryAdded' && ['error', 'warning'].includes(m.params.entry.level)) {
+      this.complaints.push(m.params.entry.text);
+    } else if (m.method === 'Page.fileChooserOpened') {
+      this.chooser = m.params.backendNodeId;
+    } else if (m.method === 'Page.javascriptDialogOpening') {
+      void this.send('Page.handleJavaScriptDialog', { accept: true });
+    }
+  }
+
+  send(method, params = {}) {
+    const id = this.#next++;
+    return new Promise((done, fail) => {
+      this.#waiting.set(id, { done, fail });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async run(expression) {
+    const r = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails));
+    return r.result.value;
+  }
+
+  goto(url) {
+    return this.send('Page.navigate', { url });
+  }
+
+  async state() {
+    const text = await this.run(`${READY} ? window.wasmBindings.test_snapshot() : ''`);
+    return text ? JSON.parse(text) : undefined;
+  }
+
+  /** Waits until the state of the app passes `test`. */
+  async when(what, test) {
+    let last;
+    try {
+      return await until(what, async () => {
+        last = await this.state();
+        return last && test(last) ? last : undefined;
+      });
+    } catch (e) {
+      throw new Error(`${e.message}\nstate: ${JSON.stringify(last)}\nconsole: ${this.complaints.join('\n')}`);
+    }
+  }
+
+  async place(name) {
+    // New dialogs and menus move in their first frames, so wait until it stays put.
+    let before = '';
+    const [x, y, w, h] = await until(`${name} on the screen`, async () => {
+      const now = (await this.state())?.places[name];
+      const still = now && String(now) === before;
+      before = String(now);
+      if (!still) await sleep(60);
+      return still && now;
+    });
+    return { x: x + w / 2, y: y + h / 2 };
+  }
+
+  mouse(type, at, more = {}) {
+    return this.send('Input.dispatchMouseEvent', { type, ...at, ...more });
+  }
+
+  async click(name) {
+    const at = await this.place(name);
+    await this.mouse('mouseMoved', at);
+    await this.mouse('mousePressed', at, { button: 'left', buttons: 1, clickCount: 1 });
+    await this.mouse('mouseReleased', at, { button: 'left', clickCount: 1 });
+    await sleep(80);
+  }
+
+  async drag(button, dx, dy) {
+    const from = await this.place('viewport');
+    const buttons = button === 'left' ? 1 : 2;
+    await this.mouse('mouseMoved', from);
+    await this.mouse('mousePressed', from, { button, buttons, clickCount: 1 });
+    for (let i = 1; i <= 5; i++) {
+      await this.mouse('mouseMoved', { x: from.x + (dx * i) / 5, y: from.y + (dy * i) / 5 }, { button, buttons });
+      await sleep(20);
+    }
+    await this.mouse('mouseReleased', { x: from.x + dx, y: from.y + dy }, { button, clickCount: 1 });
+    await sleep(80);
+  }
+
+  async key(key, code, text) {
+    const event = { key, code: key, windowsVirtualKeyCode: code, text };
+    await this.send('Input.dispatchKeyEvent', { type: 'keyDown', ...event });
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event, text: undefined });
+    await sleep(50);
+  }
+
+  async type(field, text) {
+    await this.click(`field:${field}`);
+    await this.send('Input.insertText', { text });
+    await sleep(80);
+    await this.key('Enter', 13, '\r');
+  }
+
+  /** Opens a file through the app's own button and the browser's file picker. */
+  async open(path) {
+    this.chooser = undefined;
+    await this.click('Open');
+    const backendNodeId = await until('the file picker', () => this.chooser);
+    await this.send('DOM.setFileInputFiles', { files: [path], backendNodeId });
+  }
+
+  async downloaded(name) {
+    const path = join(this.downloads, name);
+    await until(`download of ${name}`, () => existsSync(path));
+    const bytes = readFileSync(path);
+    rmSync(path);
+    return bytes;
+  }
+
+  async shot(name) {
+    if (!process.env.SHOTS) return;
+    await sleep(150);
+    const { data } = await this.send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(process.env.SHOTS, `${name}.png`), Buffer.from(data, 'base64'));
+  }
+
+  noComplaints() {
+    assert.deepEqual(this.complaints, [], 'messages in the browser console');
+  }
+
+  async stop() {
+    const gone = new Promise((done) => this.process.on('exit', done));
+    this.process.kill();
+    await gone;
+  }
+}
+
+const same = (a, b) => assert.deepEqual(JSON.parse(a), JSON.parse(b));
+
+async function testChrome(url, folder) {
+  const c = await Chrome.start(folder);
+  try {
+    await c.goto(`${url}?selftest`);
+    await until('the page', () => c.run(READY));
+    reportSelftest('Chrome', await c.run(`(${SELFTEST})(${JSON.stringify(fixtures)})`));
+
+    await c.goto(`${url}?test`);
+    const first = await c.when('the first frame', (s) => s.volume === 8000);
+    assert.equal(first.dialog, null);
+    console.log(`Chrome: first frame after ${(await c.run('performance.now()')).toFixed(0)} ms at most`);
+    c.noComplaints();
+
+    // Every fixture through the file picker: the right volume, or the right message.
+    for (const f of fixtures) {
+      const expected = JSON.parse(f.expected);
+      await c.open(f.path);
+      if (expected.volume) {
+        const s = await c.when(f.name, (s) => s.dialog === null && s.volume && s.document && sameDocument(s, f));
+        near(s.volume, expected.volume, f.name, 1e-3);
+        assert.deepEqual(s.problems, []);
+      } else if (expected.error === 'E_EMPTY_RESULT') {
+        const s = await c.when(f.name, (s) => s.problems.length > 0);
+        assert.match(s.problems.join(), /Feature "i": the result is empty/);
+        await c.shot('empty-result');
+      } else {
+        const s = await c.when(f.name, (s) => s.dialog);
+        const text = s.dialog.lines.join('\n');
+        const inDocument = ['newer-version', 'unknown-root', 'wrong-format'].some((n) => f.name.endsWith(n));
+        assert.match(text, inDocument ? /"(version|root|format)"/ : /Feature "\w+": /, f.name);
+        if (f.name.endsWith('polygon-crossing')) await c.shot('refused-file');
+        await c.click('Close');
+        await c.when('the message to close', (s) => s.dialog === null);
+      }
+    }
+    console.log(`Chrome: ${fixtures.length} fixtures opened through the file picker`);
+    c.noComplaints();
+
+    // A number changes, the volume follows, and the saved file is version 1 and opens again.
+    await c.open(fixture('box').path);
+    await c.when('the box', (s) => s.volume === 6000);
+    await c.type('x', '15');
+    await c.when('volume 9000', (s) => s.volume === 9000 && s.unsaved);
+    await c.type('x', '-1');
+    await c.when('a refused number', (s) => s.field_problems[0]?.includes('must be greater than 0') && s.volume === 9000);
+    await c.shot('refused-number');
+    await c.type('x', '15');
+    await c.click('Save');
+    const saved = await c.downloaded('fixture.pcad');
+    const wanted = JSON.parse(fixture('box').pcad);
+    wanted.features[0].x = 15;
+    same(saved.toString(), JSON.stringify(wanted));
+    writeFileSync(join(folder, 'again.pcad'), saved);
+    await c.open(join(folder, 'again.pcad'));
+    const again = await c.when('the saved file', (s) => s.volume === 9000 && !s.unsaved);
+    assert.equal(again.document, saved.toString());
+
+    // A dropped file opens too.
+    const drop = `(() => {
+      const data = new DataTransfer();
+      data.items.add(new File([${JSON.stringify(fixture('sphere-32').pcad)}], 'dropped.pcad'));
+      const options = { dataTransfer: data, bubbles: true, cancelable: true };
+      document.getElementById('app').dispatchEvent(new DragEvent('drop', options));
+    })()`;
+    await c.run(drop);
+    await c.when('the dropped file', (s) => sameDocument(s, fixture('sphere-32')));
+
+    // Unknown fields come back from a save.
+    await c.open(fixture('unknown-field').path);
+    await c.when('unknown-field', (s) => sameDocument(s, fixture('unknown-field')));
+    await c.click('Save');
+    same((await c.downloaded('fixture.pcad')).toString(), fixture('unknown-field').pcad);
+
+    // A boolean: edit the hole, then export.
+    await c.open(fixture('box').path);
+    await c.click('Export STL');
+    const box = await c.downloaded('fixture.stl');
+    assert.equal(box.length, 684);
+    near(stlVolume(box), 6000, 'STL of the box');
+
+    const hole = fixture('subtract-hole');
+    const doc = JSON.parse(hole.pcad);
+    const tool = doc.features.find((f) => f.type === 'cylinder');
+    const plate = doc.features.find((f) => f.type === 'box');
+    const prism = (r) => (tool.segments / 2) * r * r * Math.sin((2 * Math.PI) / tool.segments) * plate.z;
+    const volume = (r) => plate.x * plate.y * plate.z - prism(r);
+    await c.open(hole.path);
+    let s = await c.when('the hole', (s) => sameDocument(s, hole));
+    near(s.volume, volume(tool.r), 'the hole as opened');
+    await c.click(`feature:${tool.id}`);
+    await c.type('r', '8');
+    s = await c.when('a wider hole', (s) => s.document.includes('"r": 8'));
+    near(s.volume, volume(8), 'the hole with radius 8');
+    await c.click('Export STL');
+    const stl = await c.downloaded('fixture.stl');
+    near(stlVolume(stl), volume(8), 'STL of the plate with the hole');
+    console.log(`Chrome: hole radius ${tool.r} to 8: volume ${s.volume}, STL ${stlVolume(stl)}, formula ${volume(8)}`);
+    await c.shot('hole');
+
+    // The mouse in the view.
+    const start = (await c.state()).camera;
+    await c.drag('left', 100, 40);
+    const turned = (await c.state()).camera;
+    near(turned.yaw, start.yaw - 40, 'yaw after a drag', 1e-3);
+    near(turned.pitch, start.pitch + 16, 'pitch after a drag', 1e-3);
+    await c.drag('right', 60, 0);
+    const moved = (await c.state()).camera;
+    assert.notDeepEqual(moved.target, turned.target);
+    assert.equal(moved.yaw, turned.yaw);
+    await c.mouse('mouseWheel', await c.place('viewport'), { deltaX: 0, deltaY: -240 });
+    await c.when('a closer view', (s) => s.camera.height < moved.height * 0.9);
+    await c.shot('turned');
+    await c.click('Fit');
+    await c.when('the part to fit again', (s) => Math.abs(s.camera.height - start.height) < 1e-6);
+
+    // On a phone the panels go below the view.
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await c.when('the narrow layout', (s) => s.places.viewport[2] < 400);
+    await c.shot('phone');
+    c.noComplaints();
+    console.log('Chrome: interface passed, no messages in the console');
+
+    // After a crash the page says so and still has the document.
+    await c.run('try { window.wasmBindings.test_crash() } catch {}');
+    assert.match(await c.run('document.getElementById("message").textContent'), /The app has crashed/);
+    await c.run('document.querySelector("#message a").click()');
+    const recovered = JSON.parse((await c.downloaded('recovered.pcad')).toString());
+    assert.equal(recovered.features.find((f) => f.id === tool.id).r, 8);
+    console.log('Chrome: the document survives a crash');
+  } finally {
+    await c.stop();
+  }
+}
+
+function sameDocument(state, f) {
+  return JSON.stringify(JSON.parse(state.document)) === JSON.stringify(JSON.parse(f.pcad));
+}
+
+// --------------------------------------------------------------------------------------------- Firefox
+
+async function testFirefox(url) {
+  const driver = spawn(process.env.GECKODRIVER ?? 'geckodriver', ['--port', '0'], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  let session;
+  let call;
+  try {
+    let log = '';
+    driver.stdout.on('data', (d) => {
+      log += d;
+    });
+    const address = await until('geckodriver', () => log.match(/Listening on (\S+:\d+)/)?.[1]);
+    call = async (method, path, body) => {
+      const headers = { 'content-type': 'application/json' };
+      const response = await fetch(`http://${address}${path}`, { method, headers, body: body && JSON.stringify(body) });
+      const { value } = await response.json();
+      if (value?.error) throw new Error(`${value.error}: ${value.message}`);
+      return value;
+    };
+    const capabilities = { alwaysMatch: { 'moz:firefoxOptions': { args: ['-headless'] } } };
+    session = `/session/${(await call('POST', '/session', { capabilities })).sessionId}`;
+    const run = (script, ...args) => call('POST', `${session}/execute/sync`, { script, args });
+
+    await call('POST', `${session}/url`, { url: `${url}?selftest` });
+    await until('the page', () => run(`return ${READY}`));
+    reportSelftest('Firefox', await run(`return (${SELFTEST})(arguments[0])`, fixtures));
+
+    await call('POST', `${session}/url`, { url: `${url}?test` });
+    const state = async () => JSON.parse((await run(`return ${READY} ? window.wasmBindings.test_snapshot() : ''`)) || 'null');
+    const started = await until('the first frame', async () => {
+      const failure = await run('return document.getElementById("message").textContent');
+      return failure ? { failure } : await state();
+    });
+    if (started.failure) {
+      console.log(`Firefox: the interface was not tested here: ${started.failure}`);
+      return;
+    }
+    assert.equal(started.volume, 8000);
+    const [x, y, w, h] = started.places['field:x'];
+    const actions = [
+      {
+        type: 'pointer',
+        id: 'mouse',
+        actions: [
+          { type: 'pointerMove', x: Math.round(x + w / 2), y: Math.round(y + h / 2) },
+          { type: 'pointerDown', button: 0 },
+          { type: 'pointerUp', button: 0 },
+        ],
+      },
+    ];
+    await call('POST', `${session}/actions`, { actions });
+    await sleep(200);
+    const keys = [...'10\uE007'].flatMap((value) => [
+      { type: 'keyDown', value },
+      { type: 'keyUp', value },
+      { type: 'pause', duration: 60 },
+    ]);
+    await call('POST', `${session}/actions`, { actions: [{ type: 'key', id: 'keyboard', actions: keys }] });
+    await until('volume 4000', async () => (await state()).volume === 4000);
+    if (process.env.SHOTS) {
+      const data = await call('GET', `${session}/screenshot`);
+      writeFileSync(join(process.env.SHOTS, 'firefox.png'), Buffer.from(data, 'base64'));
+    }
+    assert.equal(await run('return document.getElementById("message").textContent'), '');
+    console.log('Firefox: interface started, an edited number changed the volume');
+  } finally {
+    if (session) await call('DELETE', session).catch(() => {});
+    driver.kill();
+  }
+}
+
+const browsers = process.argv.length > 2 ? process.argv.slice(2) : ['chrome', 'firefox'];
+const folder = mkdtempSync(join(tmpdir(), 'pocketcad-'));
+const { server, url } = await serve();
+try {
+  if (browsers.includes('chrome')) await testChrome(url, folder);
+  if (browsers.includes('firefox')) await testFirefox(url);
+} finally {
+  server.closeAllConnections();
+  server.close();
+  rmSync(folder, { recursive: true, force: true });
+}

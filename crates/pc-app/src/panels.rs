@@ -1,0 +1,411 @@
+//! What each part of the window shows.
+
+use egui::{Align, ComboBox, Frame, Grid, Id, Layout, Modal, Rect, Response, RichText, Ui, UiBuilder};
+use pc_doc::{BooleanOp, Document, FeatureType, Shape};
+use serde_json::json;
+
+use crate::app::Dialog;
+use crate::camera::StandardView;
+use crate::field::{self, Action, Target};
+use crate::{App, Platform, strings, theme};
+
+const LABEL_WIDTH: f32 = 76.0;
+const NUMBER_WIDTH: f32 = 90.0;
+const LICENCES_PAGE: &str = "licences.html";
+
+/// At most three decimals, without trailing zeros; very large and small values in powers of ten.
+fn show_number(x: f64) -> String {
+    if x != 0.0 && !(1e-3..1e9).contains(&x.abs()) {
+        return format!("{x:.4e}");
+    }
+    let text = format!("{x:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// A label at the left of a fixed width, so that the fields after it line up.
+fn row_label(ui: &mut Ui, text: &str) {
+    let size = egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_width(LABEL_WIDTH);
+        ui.label(text);
+    });
+}
+
+impl<P: Platform> App<P> {
+    /// Remembers where a widget is, for tests.
+    fn note(&mut self, name: impl Into<String>, response: &Response) {
+        self.places.insert(name.into(), response.rect);
+    }
+
+    fn button(&mut self, ui: &mut Ui, text: &str) -> bool {
+        let response = ui.button(text);
+        self.note(text, &response);
+        response.clicked()
+    }
+
+    pub(crate) fn toolbar(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if self.button(ui, strings::NEW) {
+                self.request_open(Document::default());
+            }
+            if self.button(ui, strings::OPEN) {
+                self.platform.choose_file();
+            }
+            if self.button(ui, strings::SAVE) {
+                self.save();
+            }
+            if self.button(ui, strings::EXPORT_STL) {
+                self.export_stl();
+            }
+            ui.separator();
+            if self.button(ui, strings::FIT) {
+                self.viewport.fit = true;
+            }
+            ui.menu_button(strings::VIEW, |ui| {
+                for view in StandardView::ALL {
+                    if ui.button(view.name()).clicked() {
+                        self.viewport.camera.set_view(view);
+                        ui.close();
+                    }
+                }
+            });
+            ui.checkbox(&mut self.viewport.camera.perspective, strings::PERSPECTIVE);
+            ui.separator();
+            ui.label(strings::NAME);
+            self.field(ui, &Target::Name, 160.0);
+            if self.unsaved {
+                ui.label("*").on_hover_text(strings::UNSAVED);
+            }
+            if self.button(ui, strings::HELP) {
+                self.dialog = Some(Dialog::Help);
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    pub(crate) fn status(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let Some(solid) = self.result.solid.clone() else {
+                ui.colored_label(theme::error(ui.visuals()), strings::NO_RESULT);
+                return;
+            };
+            ui.label(RichText::new(format!("Volume {} mm³", show_number(solid.volume))).strong());
+            ui.separator();
+            let [x, y, z] = solid.bounds.size().map(show_number);
+            ui.label(format!("Size {x} × {y} × {z} mm"));
+            ui.separator();
+            ui.label(format!("{} triangles", solid.mesh.triangles.len()));
+            ui.separator();
+            ui.label(format!("rebuilt in {:.1} ms", self.millis));
+            ui.separator();
+            ui.label("file version 1");
+        });
+    }
+
+    /// Why there is no solid, over the empty view.
+    pub(crate) fn problems(&mut self, ui: &mut Ui, view: Rect) {
+        if self.result.problems.is_empty() {
+            return;
+        }
+        ui.scope_builder(UiBuilder::new().max_rect(view.shrink(12.0)), |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                for p in &self.result.problems {
+                    ui.colored_label(theme::error(ui.visuals()), &p.message);
+                }
+            });
+        });
+    }
+
+    pub(crate) fn feature_list(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.heading(strings::FEATURES);
+        let failed = |id: &str| self.result.problems.iter().any(|p| p.feature.as_deref() == Some(id));
+        let rows: Vec<(String, String, bool)> = self
+            .doc
+            .features()
+            .iter()
+            .map(|f| {
+                let mut text = format!("{}  {}", f.id, strings::feature_type(f.shape.feature_type()));
+                let state = if failed(&f.id) {
+                    strings::FAILED
+                } else if self.result.blocked.contains(&f.id) {
+                    strings::BLOCKED
+                } else {
+                    ""
+                };
+                let root = if self.doc.root() == f.id { strings::RESULT } else { "" };
+                for mark in [root, state].into_iter().filter(|m| !m.is_empty()) {
+                    text += &format!("  [{mark}]");
+                }
+                (f.id.clone(), text, !state.is_empty())
+            })
+            .collect();
+        for (index, (id, text, bad)) in rows.into_iter().enumerate() {
+            let mut text = RichText::new(text);
+            if bad {
+                text = text.color(theme::error(ui.visuals()));
+            }
+            let response = ui.selectable_label(index == self.selected, text);
+            self.note(format!("feature:{id}"), &response);
+            if response.clicked() {
+                self.select(index);
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let menu = ui.menu_button(strings::ADD, |ui| {
+                for kind in FeatureType::ALL {
+                    let response = ui.button(strings::feature_type(kind));
+                    self.note(format!("add:{}", kind.as_str()), &response);
+                    if response.clicked() {
+                        self.use_drafts();
+                        self.apply(self.doc.with_new(kind));
+                        self.selected = self.doc.features().len() - 1;
+                        ui.close();
+                    }
+                }
+            });
+            self.note(strings::ADD, &menu.response);
+            ui.add_enabled_ui(self.doc.features().len() > 1, |ui| {
+                if self.button(ui, strings::DELETE_LAST) {
+                    self.delete_last();
+                }
+            });
+        });
+    }
+
+    /// The field for `target`, showing its value from the document.
+    fn field(&mut self, ui: &mut Ui, target: &Target, width: f32) {
+        let number = |feature: usize, path: &[&str]| self.number(feature, path);
+        let (name, current) = match target {
+            Target::Name => ("name".into(), self.doc.name().to_owned()),
+            Target::Number { feature, path } => {
+                (path.join("."), number(*feature, path).map_or_else(String::new, field::number_text))
+            }
+            Target::Points { feature } => match &self.doc.features()[*feature].shape {
+                Shape::Extrude { points, .. } => ("points".into(), field::points_text(points)),
+                _ => return,
+            },
+        };
+        let (action, response) = field::show(ui, &mut self.drafts, target, &current, width);
+        self.note(format!("field:{name}"), &response);
+        match action {
+            Action::None => {}
+            Action::Commit => self.use_draft(target),
+            Action::Step(by) => {
+                let from = match self.drafts.get(target) {
+                    Some(draft) => field::parse_number(&draft.text),
+                    None => field::parse_number(&current),
+                };
+                if let Some(from) = from {
+                    // Hides rounding noise such as 0.30000000000000004.
+                    let text = field::number_text(((from + by) * 1e9).round() / 1e9);
+                    self.drafts.insert(target.clone(), field::Draft { text, problem: None });
+                    self.use_draft(target);
+                }
+            }
+        }
+    }
+
+    fn number(&self, feature: usize, path: &[&str]) -> Option<f64> {
+        let axis = |v: &[f64; 3]| v.get(path.get(1)?.parse::<usize>().ok()?).copied();
+        match (&self.doc.features()[feature].shape, path[0]) {
+            (Shape::Box { size }, "x") => Some(size[0]),
+            (Shape::Box { size }, "y") => Some(size[1]),
+            (Shape::Box { size }, "z") => Some(size[2]),
+            (Shape::Cylinder { r, .. } | Shape::Sphere { r, .. }, "r") => Some(*r),
+            (Shape::Cylinder { h, .. } | Shape::Extrude { h, .. }, "h") => Some(*h),
+            (Shape::Cylinder { segments, .. } | Shape::Sphere { segments, .. }, "segments") => {
+                Some(f64::from(*segments))
+            }
+            (Shape::Transform { translate, .. }, "translate") => axis(translate),
+            (Shape::Transform { rotate, .. }, "rotate") => axis(rotate),
+            _ => None,
+        }
+    }
+
+    fn number_row(&mut self, ui: &mut Ui, label: &str, path: &'static [&'static str], unit: &str) {
+        let target = Target::Number { feature: self.selected, path };
+        ui.horizontal(|ui| {
+            row_label(ui, label);
+            self.field(ui, &target, NUMBER_WIDTH);
+            ui.label(unit);
+        });
+        field::show_problem(ui, &self.drafts, &target);
+    }
+
+    pub(crate) fn properties(&mut self, ui: &mut Ui) {
+        let feature = self.doc.features()[self.selected].clone();
+        ui.add_space(4.0);
+        ui.heading(format!("{}  {}", feature.id, strings::feature_type(feature.shape.feature_type())));
+        ui.add_space(4.0);
+        match &feature.shape {
+            Shape::Box { .. } => {
+                self.number_row(ui, "Size X", &["x"], "mm");
+                self.number_row(ui, "Size Y", &["y"], "mm");
+                self.number_row(ui, "Size Z", &["z"], "mm");
+            }
+            Shape::Cylinder { .. } => {
+                self.number_row(ui, "Radius", &["r"], "mm");
+                self.number_row(ui, "Height", &["h"], "mm");
+                self.number_row(ui, "Segments", &["segments"], "");
+            }
+            Shape::Sphere { .. } => {
+                self.number_row(ui, "Radius", &["r"], "mm");
+                self.number_row(ui, "Segments", &["segments"], "");
+            }
+            Shape::Extrude { .. } => {
+                self.number_row(ui, "Height", &["h"], "mm");
+                ui.label(strings::POINTS);
+                let target = Target::Points { feature: self.selected };
+                self.field(ui, &target, f32::INFINITY);
+                field::show_problem(ui, &self.drafts, &target);
+            }
+            Shape::Transform { input, .. } => {
+                if let Some(id) = self.input_row(ui, strings::INPUT, input, &[]) {
+                    self.apply(self.doc.with_field(self.selected, "input", id.into()));
+                }
+                ui.label(strings::MOVE);
+                self.number_row(ui, "X", &["translate", "0"], "mm");
+                self.number_row(ui, "Y", &["translate", "1"], "mm");
+                self.number_row(ui, "Z", &["translate", "2"], "mm");
+                ui.label(strings::TURN);
+                self.number_row(ui, "X", &["rotate", "0"], "°");
+                self.number_row(ui, "Y", &["rotate", "1"], "°");
+                self.number_row(ui, "Z", &["rotate", "2"], "°");
+            }
+            Shape::Boolean { op, inputs } => self.boolean(ui, *op, inputs),
+        }
+        ui.add_space(8.0);
+        if self.doc.root() == feature.id {
+            ui.weak(strings::IS_ROOT);
+        } else if self.button(ui, strings::SET_ROOT) {
+            self.use_drafts();
+            self.apply(self.doc.with_root(&feature.id));
+        }
+    }
+
+    fn boolean(&mut self, ui: &mut Ui, op: BooleanOp, inputs: &[String]) {
+        let mut changed: Option<Vec<String>> = None;
+        for (i, input) in inputs.iter().enumerate() {
+            let label = match (op, i) {
+                (BooleanOp::Subtract, 0) => strings::BASE,
+                (BooleanOp::Subtract, _) => strings::CUT,
+                _ => strings::INPUT,
+            };
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(id) = self.input_row(ui, label, input, inputs) {
+                        changed.get_or_insert_with(|| inputs.to_vec())[i] = id;
+                    }
+                    let remove = ui.add_enabled(inputs.len() > 1, egui::Button::new("×").small());
+                    if remove.on_hover_text(strings::REMOVE).clicked() {
+                        changed.get_or_insert_with(|| inputs.to_vec()).remove(i);
+                    }
+                });
+            });
+        }
+        let free = self.free_inputs(inputs);
+        if !free.is_empty() {
+            ui.menu_button(strings::ADD_INPUT, |ui| {
+                for id in free {
+                    if ui.button(&id).clicked() {
+                        changed.get_or_insert_with(|| inputs.to_vec()).push(id);
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if let Some(inputs) = changed {
+            self.apply(self.doc.with_field(self.selected, "inputs", json!(inputs)));
+        }
+    }
+
+    /// Features the selected one may use and does not use yet: only earlier ones.
+    fn free_inputs(&self, used: &[String]) -> Vec<String> {
+        let earlier = self.doc.features()[..self.selected].iter();
+        earlier.map(|f| &f.id).filter(|id| !used.contains(id)).cloned().collect()
+    }
+
+    /// Returns the new input when another one is picked.
+    fn input_row(&mut self, ui: &mut Ui, label: &str, input: &str, used: &[String]) -> Option<String> {
+        let mut picked = None;
+        ui.horizontal(|ui| {
+            row_label(ui, label);
+            let combo = ComboBox::from_id_salt(label).selected_text(input).width(NUMBER_WIDTH);
+            combo.show_ui(ui, |ui| {
+                for id in self.free_inputs(used) {
+                    if ui.selectable_label(id == input, &id).clicked() {
+                        picked = Some(id);
+                    }
+                }
+            });
+        });
+        picked
+    }
+
+    pub(crate) fn dialogs(&mut self, ui: &Ui) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        let response = Modal::new(Id::unique("dialog")).show(ui.ctx(), |ui| {
+            ui.set_max_width(440.0);
+            match &dialog {
+                Dialog::Notice { title, lines } => {
+                    ui.heading(title);
+                    for line in lines {
+                        ui.colored_label(theme::error(ui.visuals()), line);
+                    }
+                }
+                Dialog::Discard(_) => {
+                    ui.heading(strings::DISCARD_TITLE);
+                }
+                Dialog::Help => {
+                    Grid::new("help").num_columns(2).show(ui, |ui| {
+                        for (what, how) in strings::HELP_ROWS {
+                            ui.strong(what);
+                            ui.label(how);
+                            ui.end_row();
+                        }
+                    });
+                    ui.separator();
+                    ui.label(strings::ABOUT);
+                    ui.hyperlink_to(strings::LICENCES, LICENCES_PAGE);
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let discard = matches!(dialog, Dialog::Discard(_)) && self.button(ui, strings::DISCARD);
+                let keep = if matches!(dialog, Dialog::Discard(_)) { strings::KEEP } else { strings::CLOSE };
+                (discard, self.button(ui, keep))
+            })
+            .inner
+        });
+        let (discard, close) = response.inner;
+        match dialog {
+            Dialog::Discard(doc) if discard => self.open(*doc),
+            _ if close || response.should_close() => {}
+            dialog => self.dialog = Some(dialog),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_short() {
+        for (x, text) in [
+            (8000.0, "8000"),
+            (0.0, "0"),
+            (936.433_545_677, "936.434"),
+            (0.1, "0.1"),
+            (1e-5, "1.0000e-5"),
+            (2.5e12, "2.5000e12"),
+        ] {
+            assert_eq!(show_number(x), text);
+        }
+    }
+}
