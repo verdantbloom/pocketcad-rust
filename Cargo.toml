@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "0BSD"
+repository = "https://github.com/verdantbloom/pocketcad-rust"
+publish = false
+
+[workspace.dependencies]
+pc-doc = { path = "crates/pc-doc" }
+pc-eval = { path = "crates/pc-eval" }
+pc-geom = { path = "crates/pc-geom" }
+pc-io = { path = "crates/pc-io" }
+pc-kernel = { path = "crates/pc-kernel" }
+
+# Exact pins: the kernel is young, and wasm-bindgen must match its command line tool.
+manifold-rust = { version = "=0.19.10", default-features = false }
+wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.107"
+web-sys = "=0.3.107"
+
+# float_roundtrip reads every number back to the same double; preserve_order keeps the field order.
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
+egui = { version = "0.38.1", default-features = false }
+egui_glow = { version = "0.38.1", default-features = false }
+epaint_default_fonts = "0.38.1"
+glow = "0.17"
+web-time = "1.1"
+log = "0.4"
+bytemuck = "1.16"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+# The kernel is too slow to test without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.release.package.manifold-rust]
+opt-level = 3

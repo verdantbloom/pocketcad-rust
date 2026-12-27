@@ -1,0 +1,16 @@
+[package]
+name = "pc-kernel"
+description = "Booleans, behind a small trait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+manifold-rust.workspace = true
+pc-geom.workspace = true

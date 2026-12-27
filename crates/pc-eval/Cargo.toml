@@ -1,0 +1,22 @@
+[package]
+name = "pc-eval"
+description = "Turns a document into a solid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pc-doc.workspace = true
+pc-geom.workspace = true
+pc-kernel.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+pc-io.workspace = true
+proptest.workspace = true
