@@ -47,30 +47,9 @@ impl<P: Platform> App<P> {
     pub(crate) fn toolbar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if self.button(ui, strings::NEW) {
-                self.request_open(Document::default());
-            }
-            if self.button(ui, strings::OPEN) {
-                self.platform.choose_file();
-            }
-            if self.button(ui, strings::SAVE) {
-                self.save();
-            }
-            if self.button(ui, strings::EXPORT_STL) {
-                self.export_stl();
-            }
+            self.file_buttons(ui);
             ui.separator();
-            // Not in a part of its own that is enabled as a whole: such a part does not wrap to the next row.
-            let undo = ui.add_enabled(self.can_undo(), egui::Button::new(strings::UNDO));
-            self.note(strings::UNDO, &undo);
-            if undo.clicked() {
-                self.undo();
-            }
-            let redo = ui.add_enabled(self.can_redo(), egui::Button::new(strings::REDO));
-            self.note(strings::REDO, &redo);
-            if redo.clicked() {
-                self.redo();
-            }
+            self.history_buttons(ui);
             ui.separator();
             if self.button(ui, strings::FIT) {
                 self.viewport.fit = true;
@@ -88,24 +67,72 @@ impl<P: Platform> App<P> {
                 ui.checkbox(&mut self.viewport.camera.perspective, strings::PERSPECTIVE);
             }
             ui.separator();
-            ui.label(strings::NAME);
-            if self.names_hidden {
-                ui.allocate_space(egui::vec2(160.0, ui.spacing().interact_size.y));
-            } else {
-                self.field(ui, &Target::Name, 160.0);
-            }
-            if self.unsaved {
-                ui.label("*").on_hover_text(strings::UNSAVED);
-            }
-            if self.button(ui, strings::HELP) {
-                self.dialog = Some(Dialog::Help);
-            }
-            if self.button(ui, strings::FEEDBACK) && !self.platform.open_feedback() {
-                let (title, lines) = (strings::NO_FEEDBACK.into(), vec![strings::RELOAD.into()]);
-                self.dialog = Some(Dialog::Notice { title, lines });
-            }
+            self.name_field(ui);
+            self.help_buttons(ui);
         });
         ui.add_space(4.0);
+    }
+
+    pub(crate) fn history_buttons(&mut self, ui: &mut Ui) {
+        // Not in a part of its own that is enabled as a whole: such a part does not wrap to the next row.
+        let undo = ui.add_enabled(self.can_undo(), egui::Button::new(strings::UNDO));
+        self.note(strings::UNDO, &undo);
+        if undo.clicked() {
+            self.undo();
+        }
+        let redo = ui.add_enabled(self.can_redo(), egui::Button::new(strings::REDO));
+        self.note(strings::REDO, &redo);
+        if redo.clicked() {
+            self.redo();
+        }
+    }
+
+    /// The name of the document, and a mark when it is not saved.
+    pub(crate) fn name_field(&mut self, ui: &mut Ui) {
+        ui.label(strings::NAME);
+        if self.names_hidden {
+            ui.allocate_space(egui::vec2(160.0, ui.spacing().interact_size.y));
+        } else {
+            self.field(ui, &Target::Name, 160.0);
+        }
+        if self.unsaved {
+            ui.label("*").on_hover_text(strings::UNSAVED);
+        }
+    }
+
+    /// Returns whether one was clicked.
+    pub(crate) fn help_buttons(&mut self, ui: &mut Ui) -> bool {
+        let help = self.button(ui, strings::HELP);
+        if help {
+            self.dialog = Some(Dialog::Help);
+        }
+        let feedback = self.button(ui, strings::FEEDBACK);
+        if feedback && !self.platform.open_feedback() {
+            let (title, lines) = (strings::NO_FEEDBACK.into(), vec![strings::RELOAD.into()]);
+            self.dialog = Some(Dialog::Notice { title, lines });
+        }
+        help || feedback
+    }
+
+    /// Returns whether one was clicked.
+    pub(crate) fn file_buttons(&mut self, ui: &mut Ui) -> bool {
+        let new = self.button(ui, strings::NEW);
+        if new {
+            self.request_open(Document::default());
+        }
+        let open = self.button(ui, strings::OPEN);
+        if open {
+            self.platform.choose_file();
+        }
+        let save = self.button(ui, strings::SAVE);
+        if save {
+            self.save();
+        }
+        let export = self.button(ui, strings::EXPORT_STL);
+        if export {
+            self.export_stl();
+        }
+        new || open || save || export
     }
 
     pub(crate) fn status(&mut self, ui: &mut Ui) {
@@ -234,6 +261,7 @@ impl<P: Platform> App<P> {
         };
         let (action, response) = field::show(ui, &mut self.drafts, target, &current, width);
         self.note(format!("field:{name}"), &response);
+        self.editing |= response.has_focus() && target.is_number();
         match action {
             Action::None => {}
             Action::Commit => self.use_draft(target),

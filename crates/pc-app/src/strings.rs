@@ -34,6 +34,10 @@ pub const PLANE: &str = "Plane";
 pub const OFFSET: &str = "Offset";
 pub const CONSTRUCTION: &str = "Construction";
 pub const CONSTRUCTION_HELP: &str = "Construction curves guide the others and are not part of the solid.";
+pub const AUTO_LEVEL: &str = "Auto H/V";
+pub const AUTO_LEVEL_HELP: &str = "New lines drawn level or upright are kept so, with a constraint.";
+pub const MENU: &str = "Menu";
+pub const DETAILS: &str = "Details";
 pub const PAD: &str = "Pad";
 pub const PAD_HELP: &str = "Makes a solid of its own from the sketch. It becomes the result.";
 pub const PAD_JOIN: &str = "Pad onto result";
@@ -174,6 +178,34 @@ pub fn freedom(dof: usize) -> String {
         1 => "1 degree of freedom: something can still move.".into(),
         n => format!("{n} degrees of freedom: things can still move."),
     }
+}
+
+/// The same in the narrow row under the view of a phone.
+pub fn short_hint(tool: Tool, placed: usize) -> &'static str {
+    match (tool, placed) {
+        (Tool::Select, _) => "Tap to select, drag to move.",
+        (Tool::Line, 0) => "Tap the first point.",
+        (Tool::Line, _) => "Tap the next, or the last to stop.",
+        (Tool::Rectangle, 0) => "Tap one corner.",
+        (Tool::Rectangle, _) => "Tap the opposite corner.",
+        (Tool::Circle | Tool::Arc, 0) => "Tap the centre.",
+        (Tool::Circle, _) => "Tap how far it reaches.",
+        (Tool::Arc, 1) => "Tap where it starts.",
+        (Tool::Arc, _) => "Tap where it ends.",
+        (Tool::Point, _) => "Tap where it goes.",
+    }
+}
+
+pub fn short_freedom(dof: usize) -> String {
+    match dof {
+        0 => "Fully constrained".into(),
+        1 => "1 degree of freedom".into(),
+        n => format!("{n} degrees of freedom"),
+    }
+}
+
+pub fn selected(count: usize) -> String {
+    format!("{count} selected")
 }
 
 pub fn constraint(kind: ConstraintType) -> &'static str {

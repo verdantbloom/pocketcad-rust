@@ -19,9 +19,44 @@ pub fn install(ctx: &egui::Context) {
         ] {
             style.text_styles.insert(kind, FontId::new(size, FontFamily::Proportional));
         }
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        space(style, false);
     });
+}
+
+/// The least width and height of what a finger has to hit.
+pub const FINGER: f32 = 40.0;
+
+fn space(style: &mut egui::Style, touch: bool) {
+    let spacing = &mut style.spacing;
+    if touch {
+        spacing.button_padding = egui::vec2(10.0, 4.0);
+        spacing.item_spacing = egui::vec2(6.0, 4.0);
+        spacing.interact_size = egui::vec2(FINGER, FINGER);
+        spacing.icon_width = 20.0;
+        spacing.icon_width_inner = 12.0;
+    } else {
+        let usual = egui::style::Spacing::default();
+        spacing.button_padding = egui::vec2(8.0, 4.0);
+        spacing.item_spacing = egui::vec2(8.0, 6.0);
+        spacing.interact_size = usual.interact_size;
+        spacing.icon_width = usual.icon_width;
+        spacing.icon_width_inner = usual.icon_width_inner;
+    }
+    // Rows that scroll sideways follow an ordinary mouse wheel.
+    style.always_scroll_the_only_direction = touch;
+}
+
+/// Makes everything large enough for fingers, or as it was.
+pub fn set_touch(ui: &mut egui::Ui, on: bool) {
+    if is_touch(ui) != on {
+        ui.ctx().all_styles_mut(|style| space(style, on));
+        let style = ui.ctx().global_style();
+        ui.set_style(style);
+    }
+}
+
+pub fn is_touch(ui: &egui::Ui) -> bool {
+    ui.spacing().interact_size.y >= FINGER
 }
 
 /// Colours of the 3D view.

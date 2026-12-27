@@ -514,6 +514,7 @@ impl<P: Platform> App<P> {
         let Some(editor) = &self.editor else { return };
         let Some(sketch) = self.doc.sketch(editor.feature) else { return };
         let (tool, construction) = (editor.tool, editor.construction);
+        let auto = self.auto_level;
         let raw = self.viewport.to_sketch(at);
         let scale = self.viewport.scale();
         let place = self.place(sketch, at, reach);
@@ -537,7 +538,7 @@ impl<P: Platform> App<P> {
             (Tool::Line, [a, b]) if same(a, b) => {}
             (Tool::Line, [a, b]) => {
                 let mut end = None;
-                let level = b.point.is_none() && b.on.is_none();
+                let level = auto && b.point.is_none() && b.on.is_none();
                 let done = self.change_sketch(|s| {
                     let (p, q) = (point(s, a), point(s, b));
                     let line = s.line(&p, &q, construction);
@@ -571,6 +572,9 @@ impl<P: Platform> App<P> {
                             [(&p, &q), (&q, &r), (&r, &t), (&t, &p)].into_iter().enumerate()
                         {
                             let line = s.line(from, to, construction);
+                            if !auto {
+                                continue;
+                            }
                             let kind = if k % 2 == 0 {
                                 ConstraintType::Horizontal
                             } else {

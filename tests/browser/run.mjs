@@ -427,13 +427,13 @@ async function testSketchInChrome(c, url, width, height) {
   await c.send('Emulation.clearDeviceMetricsOverride');
 }
 
-/** Fingers on a phone: taps for the buttons, one finger draws and drags, two move and zoom the view. */
-async function testTouchInChrome(c, url) {
+/** A phone of this size with a new document, and what fingers do to it. */
+async function startPhone(c, url, width, height) {
   // Not a scale of 2: Chrome then reports the size of the canvas in device pixels as if the scale were 1.
-  await c.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await c.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true });
   await c.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
   await c.goto(`${url}?test`);
-  await c.when('a new document', (s) => s.volume === 8000 && s.places.viewport[2] < 400);
+  await c.when('a new document', (s) => s.volume === 8000 && s.places.viewport[2] <= width && innerSize(s) <= height);
   const touch = async (type, ...points) => {
     await c.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
     await c.run(FRAMES);
@@ -444,6 +444,25 @@ async function testTouchInChrome(c, url) {
     await touch('touchEnd');
     await sleep(80);
   };
+  /** Moves one finger over the screen, in screen points. */
+  const slide = async ([x, y], [u, v]) => {
+    await touch('touchStart', [x, y]);
+    for (let i = 1; i <= 8; i++) await touch('touchMove', [x + ((u - x) * i) / 8, y + ((v - y) * i) / 8]);
+    // At rest, so that the row does not run on.
+    for (let i = 0; i < 6; i++) await touch('touchMove', [u, v]);
+    await touch('touchEnd');
+    await sleep(80);
+  };
+  /** Moves a row that is longer than the screen until a button in it is in sight. */
+  const reveal = async (name) => {
+    for (let i = 0; i < 5; i++) {
+      const { x, y } = await c.place(name);
+      const [, , w] = (await c.state()).places[name];
+      if (x - w / 2 >= 0 && x + w / 2 <= width - (width > 600 ? 130 : 0)) return;
+      await slide([width / 2, y], [width / 2 - 120, y]);
+    }
+    throw new Error(`${name} did not come into sight`);
+  };
   /** From one place of the sketch to another, in millimetres. */
   const swipe = async (from, to) => {
     const { origin, scale } = (await c.state()).sketch;
@@ -453,6 +472,126 @@ async function testTouchInChrome(c, url) {
     await touch('touchEnd');
     await sleep(80);
   };
+  return { touch, tap, slide, reveal, swipe };
+}
+
+/** The lower end of the view, which is above everything under it. */
+const innerSize = ({ places: { viewport } }) => viewport[1] + viewport[3];
+
+const stopPhone = async (c) => {
+  await c.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await c.send('Emulation.clearDeviceMetricsOverride');
+};
+
+const KEYBOARD = {
+  up: `Object.defineProperty(visualViewport, 'height', { configurable: true, get: () => innerHeight / 2 });
+    visualViewport.dispatchEvent(new Event('resize'))`,
+  down: `delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize'))`,
+};
+
+/** On a phone the drawing has most of the screen, and everything else is large enough and in reach. */
+async function testPhoneLayout(c, url, width, height) {
+  const size = `${width}x${height}`;
+  const { tap, slide, reveal, swipe } = await startPhone(c, url, width, height);
+  const sketch = (s) => JSON.parse(s.document).features.at(-1);
+  const kinds = (s) => sketch(s).constraints.map((k) => k.type);
+  const outside = ({ places: { viewport: v } }, [x, y, w, h]) =>
+    x >= v[0] + v[2] || x + w <= v[0] || y >= v[1] + v[3] || y + h <= v[1];
+  const check = (s, what) => {
+    for (const [name, place] of Object.entries(s.places)) {
+      if (name === 'viewport' || /^(entity|mark):/.test(name)) continue;
+      assert.ok(outside(s, place), `${size}, ${what}: ${name} is over the drawing`);
+      if (name !== 'hint') assert.ok(place[2] >= 40 && place[3] >= 40, `${size}, ${what}: ${name} is small: ${place}`);
+    }
+    for (const name of ['Undo', 'Redo', 'Fit', 'Menu', 'Finish sketch', 'Details']) {
+      const [x, y, w, h] = s.places[name];
+      assert.ok(x >= 0 && y >= 0 && x + w <= width && y + h <= height, `${size}, ${what}: ${name} is out of reach`);
+    }
+  };
+  const view = (s) => (s.places.viewport[2] * s.places.viewport[3]) / (width * height);
+
+  await tap('New sketch');
+  await tap('sketch:XY');
+  await c.when('the sketch', (s) => s.sketch && !s.details);
+  await tap('tool:Rectangle');
+  await swipe([-10, -10], [20, 15]);
+  await c.when('a rectangle', (s) => s.sketch.dof === 4);
+  await tap('tool:Select');
+  await tap('Fit');
+  const folded = await c.when('the folded panel', (s) => s.places.hint);
+  check(folded, 'folded');
+  assert.ok(view(folded) > 0.7, `the drawing has ${view(folded)} of ${size}`);
+  await c.shot(`phone-${size}-folded`);
+
+  await tap('Details');
+  const open = await c.when('the open panel', (s) => s.details);
+  check(open, 'open');
+  assert.ok([0, 1].every((k) => Math.abs(open.sketch.origin[k] - folded.sketch.origin[k]) < 0.01), 'the drawing moved');
+  assert.ok(view(open) > 0.4, `beside the panel the drawing has ${view(open)} of ${size}`);
+  await c.shot(`phone-${size}-open`);
+  await tap('Details');
+  await c.when('the panel to fold', (s) => !s.details);
+
+  // A size, typed while the keyboard covers the lower half.
+  await tap('entity:l3');
+  check(await c.when('a selected line', (s) => s.sketch.selection.length === 1), 'selected');
+  await c.shot(`phone-${size}-selected`);
+  await reveal('constrain:distance');
+  await tap('constrain:distance');
+  await c.when('the panel for the number', (s) => s.details);
+  await c.run(KEYBOARD.up);
+  const id = sketch(await c.state()).constraints.at(-1).id;
+  const field = `field:${id}.value`;
+  await c.when('the number over the keyboard', ({ places }) => {
+    const [x, y, w, h] = places[field] ?? [];
+    const [left, top, wide, high] = places.details;
+    return innerSize({ places }) < height / 2 && y >= top && y + h <= top + high && top + high <= height / 2 && x >= left && x + w <= left + wide;
+  });
+  await c.place(field);
+  await c.shot(`phone-${size}-keyboard`);
+  await c.send('Input.insertText', { text: '42' });
+  await sleep(80);
+  await c.key('Enter', 13, '\r');
+  await c.run(KEYBOARD.down);
+  await c.when('the size', (s) => sketch(s).constraints.at(-1).value === 42 && !s.details);
+  await c.when('the whole drawing', (s) => String(s.places.viewport) === String(folded.places.viewport));
+
+  // Undo is always there, and lines are kept level only while the switch is on.
+  await tap('Undo');
+  await c.when('the size to go', (s) => sketch(s).constraints.at(-1).value !== 42);
+  await tap('Fit');
+  const before = kinds(await c.state());
+  await reveal('Auto H/V');
+  await c.shot(`phone-${size}-switch`);
+  await tap('Auto H/V');
+  await c.when('the switch to be off', (s) => !s.auto_level);
+  const { x: far, y: row } = await c.place('Auto H/V');
+  if (width < 600) for (let i = 0; i < 3; i++) await slide([60, row], [far, row]);
+  await tap('tool:Rectangle');
+  await swipe([2, 2], [10, 8]);
+  const drawn = await c.when('a free outline', (s) => sketch(s).entities.length > 9);
+  assert.deepEqual(kinds(drawn), before);
+
+  // The feedback form is reached through the menu.
+  await tap('Menu');
+  await c.when('the menu', (s) => s.places.Feedback);
+  await c.shot(`phone-${size}-menu`);
+  await tap('Feedback');
+  await until('the form', () => c.run(`document.querySelector('.fbi-check img')?.naturalWidth > 0`));
+  c.complaints = c.complaints.filter((text) => !/GPU stall due to ReadPixels/.test(text));
+  await c.run(`[...document.querySelectorAll('.fbi-sheet button')].find((b) => b.textContent === 'Cancel').click()`);
+  await until('the form to close', () => c.run(`!document.querySelector('.fbi-sheet')`));
+  await tap('Finish sketch');
+  await c.when('the sketch to close', (s) => !s.sketch);
+  c.noComplaints();
+  await stopPhone(c);
+  console.log(`Chrome: phone of ${width} by ${height}: the drawing has ${(100 * view(folded)).toFixed(0)} % of the screen, ${(100 * view(open)).toFixed(0)} % beside the open panel; number typed over a keyboard, switch and menu passed`);
+}
+
+/** Fingers on a phone: taps for the buttons, one finger draws and drags, two move and zoom the view. */
+async function testTouchInChrome(c, url) {
+  for (const size of [[360, 740], [390, 844], [844, 390]]) await testPhoneLayout(c, url, ...size);
+  const { touch, tap, swipe } = await startPhone(c, url, 390, 844);
   const entity = (s, id) => JSON.parse(s.document).features.at(-1).entities.find((e) => e.id === id);
   await tap('New sketch');
   await tap('sketch:XZ');
@@ -483,8 +622,7 @@ async function testTouchInChrome(c, url) {
   await c.when('the pad', (s) => s.volume > 0 && s.volume !== 8000 && s.problems.length === 0);
   await c.shot('sketch-pad-phone');
   c.noComplaints();
-  await c.send('Emulation.setTouchEmulationEnabled', { enabled: false });
-  await c.send('Emulation.clearDeviceMetricsOverride');
+  await stopPhone(c);
   console.log('Chrome: sketched, dragged, pinched and padded with fingers in a window of 390 by 844');
 }
 

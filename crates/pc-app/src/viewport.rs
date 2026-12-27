@@ -35,6 +35,8 @@ pub struct Viewport {
     pub outline: Vec<[Vec3; 2]>,
     /// Where it was drawn last.
     pub rect: Rect,
+    /// Frames in which a plane just turned to is still fitted, while the panels around the view find their sizes.
+    settling: u8,
     renderer: Arc<Mutex<Renderer>>,
 }
 
@@ -47,6 +49,7 @@ impl Default for Viewport {
             flat: None,
             outline: Vec::new(),
             rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(1.0, 1.0)),
+            settling: 0,
             renderer: Arc::default(),
         }
     }
@@ -67,9 +70,11 @@ impl Viewport {
             Plane::YZ => StandardView::Right,
         });
         self.fit = true;
+        self.settling = 3;
     }
 
     pub fn leave_plane(&mut self) {
+        self.settling = 0;
         if let Some(flat) = self.flat.take() {
             self.camera = flat.before;
         }
@@ -103,12 +108,32 @@ impl Viewport {
         self.camera.pan(f64::from(d.x) / height, -f64::from(d.y) / height);
     }
 
+    /// Takes the new place of the view. A sketch stays where it is on the screen when a panel or a keyboard takes
+    /// room from one side, and is fitted again when the screen is turned.
+    fn resize(&mut self, rect: Rect) {
+        let old = std::mem::replace(&mut self.rect, rect);
+        if self.flat.is_none() || old.size() == rect.size() {
+            return;
+        }
+        if old.width() == rect.width() || old.height() == rect.height() {
+            self.camera.height *= f64::from(rect.height() / old.height());
+            self.pan(old.center() - rect.center());
+        } else if (old.width() > old.height()) != (rect.width() > rect.height()) {
+            self.fit = true;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui) -> Response {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if rect.width() < 1.0 || rect.height() < 1.0 {
             return response;
         }
-        self.rect = rect;
+        self.resize(rect);
+        if self.settling > 0 {
+            self.settling -= 1;
+            self.fit = true;
+            ui.ctx().request_repaint();
+        }
         let aspect = f64::from(rect.aspect_ratio());
         self.navigate(ui, &response, rect, aspect);
         if self.fit
@@ -118,7 +143,7 @@ impl Viewport {
                 Some(bounds) => self.camera.fit(&bounds, 0.9 * aspect),
                 None => {
                     self.camera.target = flat.plane.place([0.0, 0.0], flat.offset);
-                    self.camera.height = EMPTY_HEIGHT / aspect.min(1.0);
+                    self.camera.height = EMPTY_HEIGHT / (0.9 * aspect).min(1.0);
                 }
             }
             self.fit = false;

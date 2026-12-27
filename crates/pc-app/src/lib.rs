@@ -9,6 +9,7 @@ mod panels;
 mod platform;
 mod render;
 mod sketch_panel;
+mod sketch_phone;
 mod sketcher;
 mod strings;
 #[cfg(test)]

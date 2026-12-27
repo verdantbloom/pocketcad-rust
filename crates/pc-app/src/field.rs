@@ -95,6 +95,11 @@ pub fn focus(ui: &Ui, target: &Target) {
     ui.data_mut(|d| d.insert_temp(wanted_field(), target.id()));
 }
 
+/// Whether a field is about to get the focus, and so has to be shown.
+pub fn is_wanted(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<Id>(wanted_field())).is_some()
+}
+
 /// Shows a field with its draft, or with `current` when there is none.
 pub fn show(
     ui: &mut Ui,
@@ -127,6 +132,9 @@ pub fn show(
     if has_problem {
         edit = edit.text_color(theme::error(ui.visuals()));
     }
+    if theme::is_touch(ui) && !matches!(target, Target::Points { .. }) {
+        edit = edit.min_size(egui::vec2(0.0, theme::FINGER)).align(egui::Align2::LEFT_CENTER);
+    }
     let mut output = edit.id(id).desired_width(width).show(ui);
     let response = output.response.response;
 
@@ -144,6 +152,13 @@ pub fn show(
         let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
         output.state.cursor.set_char_range(Some(all));
         output.state.store(ui.ctx(), id);
+    }
+    if response.has_focus() {
+        // An on-screen keyboard takes room away, and must not leave the field out of sight.
+        let room = ui.clip_rect().size();
+        if ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<egui::Vec2>(id), room)) != room {
+            response.scroll_to_me(None);
+        }
     }
     if response.lost_focus() && drafts.contains_key(target) {
         if ui.input(|i| i.key_pressed(Key::Escape)) {

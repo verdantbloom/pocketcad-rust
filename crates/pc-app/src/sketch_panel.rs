@@ -1,6 +1,6 @@
 //! The panels around an open sketch, and what is done with a finished one.
 
-use egui::{Button, ComboBox, Frame, Rect, RichText, Ui, UiBuilder};
+use egui::{Button, ComboBox, Panel, RichText, ScrollArea, Ui};
 use pc_doc::BooleanOp;
 use pc_geom::Aabb;
 use pc_sketch::{ConstraintType, EntityKind, Plane, SAME, SOLVED, Sketch, ValueRule, profile};
@@ -37,6 +37,12 @@ fn pocket_reach(offset: f64, (low, high): (f64, f64)) -> [f64; 2] {
     }
 }
 
+/// Green when nothing can move.
+pub(crate) fn freedom_text(ui: &Ui, dof: usize, text: String) -> RichText {
+    let text = RichText::new(text).strong();
+    if dof == 0 { text.color(theme::palette(ui.theme()).sketch.settled) } else { text }
+}
+
 impl<P: Platform> App<P> {
     pub(crate) fn new_sketch(&mut self, plane: Plane) {
         self.use_drafts();
@@ -66,29 +72,45 @@ impl<P: Platform> App<P> {
     pub(crate) fn sketch_tools(&mut self, ui: &mut Ui) {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
-            for tool in Tool::ALL {
-                let Some(now) = self.editor.as_ref().map(|e| e.tool) else { return };
-                let response = ui.selectable_label(now == tool, strings::tool(tool));
-                self.note(format!("tool:{}", strings::tool(tool)), &response);
-                if response.clicked() {
-                    self.use_drafts();
-                    self.editor.iter_mut().for_each(|e| e.use_tool(tool));
-                }
-            }
+            self.tool_buttons(ui);
+            self.delete_button(ui);
             ui.separator();
-            self.construction_box(ui);
-            let some = self.editor.as_ref().is_some_and(|e| !e.selection.is_empty());
-            let delete = ui.add_enabled(some, Button::new(strings::DELETE));
-            self.note(strings::DELETE, &delete);
-            if delete.clicked() {
-                self.delete_in_sketch();
-            }
-            ui.separator();
-            if self.button(ui, strings::FINISH) {
-                self.finish_sketch();
-            }
+            self.finish_button(ui);
         });
         ui.add_space(2.0);
+    }
+
+    pub(crate) fn finish_button(&mut self, ui: &mut Ui) {
+        if self.button(ui, strings::FINISH) {
+            self.finish_sketch();
+        }
+    }
+
+    pub(crate) fn delete_button(&mut self, ui: &mut Ui) {
+        let some = self.editor.as_ref().is_some_and(|e| !e.selection.is_empty());
+        let delete = ui.add_enabled(some, Button::new(strings::DELETE));
+        self.note(strings::DELETE, &delete);
+        if delete.clicked() {
+            self.delete_in_sketch();
+        }
+    }
+
+    /// The tools, and how they draw.
+    pub(crate) fn tool_buttons(&mut self, ui: &mut Ui) {
+        for tool in Tool::ALL {
+            let Some(now) = self.editor.as_ref().map(|e| e.tool) else { return };
+            let response = ui.selectable_label(now == tool, strings::tool(tool));
+            self.note(format!("tool:{}", strings::tool(tool)), &response);
+            if response.clicked() {
+                self.use_drafts();
+                self.editor.iter_mut().for_each(|e| e.use_tool(tool));
+            }
+        }
+        ui.separator();
+        self.construction_box(ui);
+        let auto = ui.checkbox(&mut self.auto_level, strings::AUTO_LEVEL);
+        self.note(strings::AUTO_LEVEL, &auto);
+        auto.on_hover_text(strings::AUTO_LEVEL_HELP);
     }
 
     /// For the selected curves, or for the next ones when none is selected.
@@ -119,31 +141,31 @@ impl<P: Platform> App<P> {
         });
     }
 
-    /// What to do next and how free the sketch is, over the view.
-    pub(crate) fn sketch_notes(&mut self, ui: &mut Ui, view: Rect) {
+    /// How free the sketch is and what to do next, in a line over the view.
+    pub(crate) fn sketch_hint(&mut self, ui: &mut Ui) {
         let Some(editor) = &self.editor else { return };
-        let hint = strings::hint(editor.tool, editor.placed());
-        let freedom = strings::freedom(editor.analysis.dof);
-        let settled = editor.analysis.dof == 0;
-        let message = editor.message.as_ref().map(|m| (self.words(&m.text), m.offer.clone()));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(freedom_text(ui, editor.analysis.dof, strings::freedom(editor.analysis.dof)));
+            ui.label(strings::hint(editor.tool, editor.placed()));
+        });
+    }
+
+    /// Why a change was not made, under the view until it is closed.
+    pub(crate) fn sketch_message(&mut self, ui: &mut Ui) {
+        let Some(message) = self.editor.as_ref().and_then(|e| e.message.as_ref()) else { return };
+        let (text, offer) = (self.words(&message.text), message.offer.clone());
         let mut add = None;
         let mut close = false;
-        ui.scope_builder(UiBuilder::new().max_rect(view.shrink(8.0)), |ui| {
-            Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(460.0));
-                let colour = theme::palette(ui.theme()).sketch.settled;
-                let text = RichText::new(freedom).strong();
-                ui.label(if settled { text.color(colour) } else { text });
-                ui.label(hint);
-                if let Some((text, offer)) = message {
-                    ui.colored_label(theme::error(ui.visuals()), text);
-                    ui.horizontal(|ui| {
-                        if offer.is_some() && self.button(ui, strings::MEASURE_INSTEAD) {
-                            add = offer;
-                        }
-                        close = self.button(ui, strings::CLOSE);
-                    });
+        let most = ui.available_height() * 0.4;
+        Panel::bottom("sketch message").show(ui, |ui| {
+            ScrollArea::vertical().max_height(most).auto_shrink([false, true]).show(ui, |ui| {
+                ui.colored_label(theme::error(ui.visuals()), text);
+            });
+            ui.horizontal(|ui| {
+                if offer.is_some() && self.button(ui, strings::MEASURE_INSTEAD) {
+                    add = offer;
                 }
+                close = self.button(ui, strings::CLOSE);
             });
         });
         if let Some((kind, refs)) = add {
@@ -161,25 +183,31 @@ impl<P: Platform> App<P> {
     pub(crate) fn constraint_buttons(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.heading(strings::ADD_CONSTRAINT);
-        let Some(editor) = &self.editor else { return };
-        let Some(sketch) = self.doc.sketch(editor.feature) else { return };
+        ui.horizontal_wrapped(|ui| self.constraint_choice(ui, true));
+    }
+
+    /// Buttons for the constraints that fit the selected parts, and disabled ones for the others when `all` are
+    /// wanted. Returns how many fit.
+    pub(crate) fn constraint_choice(&mut self, ui: &mut Ui, all: bool) -> usize {
+        let Some(editor) = &self.editor else { return 0 };
+        let Some(sketch) = self.doc.sketch(editor.feature) else { return 0 };
         let chosen: Vec<usize> = editor.selection.iter().filter_map(|id| sketch.find(id)).collect();
         let fits: Vec<(ConstraintType, Option<Vec<usize>>)> =
             ConstraintType::ALL.iter().map(|&kind| (kind, sketch.arrange(kind, &chosen))).collect();
+        let count = fits.iter().filter(|(_, refs)| refs.is_some()).count();
         let mut clicked = None;
-        ui.horizontal_wrapped(|ui| {
-            for (kind, refs) in fits {
-                let response = ui.add_enabled(refs.is_some(), Button::new(strings::constraint(kind)));
-                self.note(format!("constrain:{}", kind.as_str()), &response);
-                let response = response.on_hover_text(strings::needs(kind));
-                if response.on_disabled_hover_text(strings::needs(kind)).clicked() {
-                    clicked = refs.map(|refs| (kind, refs));
-                }
+        for (kind, refs) in fits.into_iter().filter(|(_, refs)| all || refs.is_some()) {
+            let response = ui.add_enabled(refs.is_some(), Button::new(strings::constraint(kind)));
+            self.note(format!("constrain:{}", kind.as_str()), &response);
+            let response = response.on_hover_text(strings::needs(kind));
+            if response.on_disabled_hover_text(strings::needs(kind)).clicked() {
+                clicked = refs.map(|refs| (kind, refs));
             }
-        });
+        }
         if let Some((kind, refs)) = clicked {
             self.add_constraint(ui, kind, &refs);
         }
+        count
     }
 
     fn add_constraint(&mut self, ui: &Ui, kind: ConstraintType, refs: &[usize]) {
@@ -312,7 +340,12 @@ impl<P: Platform> App<P> {
         let named = if constraint.kind.is_some() { refs.join(", ") } else { self.name(&id) };
         let mut remove = false;
         ui.horizontal(|ui| {
-            let small = Button::new("×").small();
+            let cross = Button::new("×");
+            let small = if theme::is_touch(ui) {
+                cross.min_size(egui::Vec2::splat(theme::FINGER))
+            } else {
+                cross.small()
+            };
             let response = ui.add(small).on_hover_text(strings::REMOVE);
             self.note(format!("remove:{id}"), &response);
             remove = response.clicked();

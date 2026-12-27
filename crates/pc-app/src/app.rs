@@ -10,6 +10,7 @@ use web_time::Instant;
 
 use crate::display::DisplayMesh;
 use crate::field::{self, Drafts, Target};
+use crate::sketch_phone::{Details, LOW};
 use crate::sketcher::Editor;
 use crate::viewport::Viewport;
 use crate::{Inbox, IncomingFile, Platform, strings, theme};
@@ -56,6 +57,11 @@ pub struct App<P> {
     pub(crate) viewport: Viewport,
     /// Present while a sketch is edited.
     pub(crate) editor: Option<Editor>,
+    /// Keeps new lines that are drawn level or upright so.
+    pub(crate) auto_level: bool,
+    pub(crate) details: Details,
+    /// Whether a number has had the focus in this frame.
+    pub(crate) editing: bool,
     pub(crate) dialog: Option<Dialog>,
     /// Leaves all names out, of the document and of everything in it, for the picture in a feedback report.
     pub names_hidden: bool,
@@ -81,6 +87,9 @@ impl<P: Platform> App<P> {
             drafts: Drafts::new(),
             viewport: Viewport::default(),
             editor: None,
+            auto_level: true,
+            details: Details::default(),
+            editing: false,
             dialog: None,
             names_hidden: false,
             places: BTreeMap::new(),
@@ -96,6 +105,29 @@ impl<P: Platform> App<P> {
         }
         self.shortcuts(ui);
 
+        let small = ui.available_width() < NARROW || ui.available_height() < LOW;
+        let phone = small && self.editor.is_some();
+        theme::set_touch(ui, phone);
+        if phone {
+            self.phone_panels(ui);
+        } else {
+            self.panels(ui);
+        }
+        CentralPanel::no_frame().show(ui, |ui| {
+            let response = self.viewport.show(ui);
+            let rect = response.rect;
+            self.places.insert("viewport".into(), rect);
+            if self.editor.is_some() {
+                self.canvas(ui, &response);
+            } else {
+                self.problems(ui, rect);
+            }
+        });
+        self.dialogs(ui);
+    }
+
+    fn panels(&mut self, ui: &mut Ui) {
+        self.editing = false;
         Panel::top("tools").show(ui, |ui| self.toolbar(ui));
         if self.editor.is_some() {
             Panel::top("sketch tools").show(ui, |ui| self.sketch_tools(ui));
@@ -118,18 +150,10 @@ impl<P: Platform> App<P> {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.right_side(ui));
             });
         }
-        CentralPanel::no_frame().show(ui, |ui| {
-            let response = self.viewport.show(ui);
-            let rect = response.rect;
-            self.places.insert("viewport".into(), rect);
-            if self.editor.is_some() {
-                self.canvas(ui, &response);
-                self.sketch_notes(ui, rect);
-            } else {
-                self.problems(ui, rect);
-            }
-        });
-        self.dialogs(ui);
+        if self.editor.is_some() {
+            Panel::top("sketch hint").show(ui, |ui| self.sketch_hint(ui));
+            self.sketch_message(ui);
+        }
     }
 
     fn left_side(&mut self, ui: &mut Ui) {
@@ -435,6 +459,8 @@ impl<P: Platform> App<P> {
             "places": places,
             "undo": self.undo.len(),
             "redo": self.redo.len(),
+            "details": self.places.contains_key("details"),
+            "auto_level": self.auto_level,
             "sketch": self.editor.as_ref().map(|e| e.snapshot(&self.viewport)),
         })
         .to_string()

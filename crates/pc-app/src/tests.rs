@@ -882,3 +882,238 @@ fn no_name_is_shown_or_reported_while_names_are_hidden() {
     r.constrain("vertical", &["Secret4"]);
     check(&mut r, "the new one");
 }
+
+// ------------------------------------------------------------------------------------- on a small screen
+
+impl Robot {
+    fn rect(&self, name: &str) -> Rect {
+        self.at(name);
+        self.app.places[name]
+    }
+
+    /// Changes the size of the screen, as turning the phone or its keyboard does.
+    fn resize(&mut self, width: f32, height: f32) {
+        self.size = vec2(width, height);
+        for _ in 0..8 {
+            self.frame(vec![]);
+        }
+    }
+
+    fn details(&self) -> bool {
+        self.app.places.contains_key("details")
+    }
+}
+
+const PHONES: [(f32, f32); 4] = [(360.0, 740.0), (390.0, 844.0), (844.0, 390.0), (740.0, 360.0)];
+
+#[test]
+fn a_phone_shows_mostly_the_drawing_and_everything_is_in_reach() {
+    for (width, height) in PHONES {
+        let mut r = Robot::with_size(width, height);
+        r.new_sketch("XY");
+        r.resize(width, height);
+        let screen = Rect::from_min_size(Pos2::ZERO, r.size);
+        let view = r.rect("viewport");
+        assert!(!r.details());
+        assert!(view.height() > 0.7 * height && view.width() == width, "{view} of {width} by {height}");
+        for name in ["Undo", "Redo", "Fit", "Menu", "Finish sketch", "Details"] {
+            let rect = r.rect(name);
+            assert!(screen.contains_rect(rect), "{name} at {rect} is outside {width} by {height}");
+        }
+        let fingers = |r: &Robot| {
+            for (name, rect) in &r.app.places {
+                if !["entity:", "mark:", "hint"].iter().any(|p| name.starts_with(p)) {
+                    assert!(rect.width() >= 40.0 && rect.height() >= 40.0, "{name} is only {}", rect.size());
+                }
+            }
+        };
+        fingers(&r);
+        assert!(!view.intersects(r.rect("hint")), "the hint is over the drawing");
+
+        // The tools are in one row, and the tools of all sketches are the same.
+        let row = r.rect("tool:Select").center().y;
+        for name in [
+            "tool:Line",
+            "tool:Rectangle",
+            "tool:Circle",
+            "tool:Arc",
+            "tool:Point",
+            "Construction",
+            "Auto H/V",
+        ] {
+            assert_eq!(r.rect(name).center().y, row, "{name}");
+        }
+
+        // The panel opens and folds, and the drawing stays where it was.
+        let origin = r.at("entity:origin");
+        r.click("Details");
+        r.resize(width, height);
+        assert!(r.details() && !r.rect("details").intersects(r.rect("viewport")));
+        assert!((r.at("entity:origin") - origin).length() < 0.01);
+        fingers(&r);
+        r.click("Details");
+        r.resize(width, height);
+        assert!(!r.details());
+        assert_eq!(r.rect("viewport"), view);
+        assert!((r.at("entity:origin") - origin).length() < 0.01);
+
+        // The rest is in the menu, and a click into the name does not close it.
+        r.click("Menu");
+        r.type_into("field:name", "Bracket");
+        r.click("Save");
+        assert_eq!(r.log.borrow().downloads[0].0, "UntitledBracket.pcad");
+        r.click("Menu");
+        r.click("Feedback");
+        assert_eq!(r.log.borrow().feedback, 1);
+        r.click("Finish sketch");
+        assert!(r.app.editor.is_none());
+        r.resize(1280.0, 800.0);
+        assert!(r.rect("Undo").height() < 30.0, "wide windows keep their small buttons");
+    }
+}
+
+#[test]
+fn a_number_stays_in_sight_over_the_keyboard() {
+    for (width, height) in PHONES {
+        let mut r = Robot::with_size(width, height);
+        r.new_sketch("XY");
+        r.tool("Rectangle");
+        r.put(-10.0, -10.0);
+        r.put(20.0, 15.0);
+        r.tool("Select");
+        r.click("entity:l1");
+        r.click("constrain:horizontal");
+        r.click("Undo");
+        r.key(Key::Escape, Modifiers::NONE);
+        // The size of the last line is the last in the list.
+        r.click("entity:l3");
+        let mut row = r.rect("constrain:distance");
+        if row.max.x > width {
+            // It is further on in the row.
+            let from = r.at("constrain:horizontal");
+            r.drag(from, from - vec2(150.0, 0.0));
+            r.resize(width, height);
+            row = r.rect("constrain:distance");
+        }
+        assert!(row.min.x > 0.0 && row.max.x <= width, "{row}");
+        r.click("constrain:distance");
+        let id = r.sketch().constraints.last().expect("a size").id.clone();
+        let field = format!("field:{id}.value");
+        let check = |r: &Robot| {
+            let (panel, rect) = (r.rect("details"), r.rect(&field));
+            assert!(panel.contains_rect(rect), "{rect} is outside {panel}");
+            assert!(rect.max.y < r.size.y);
+        };
+        r.resize(width, height);
+        check(&r);
+        r.resize(width, height / 2.0);
+        assert!(r.rect("viewport").height() > 30.0, "{}", r.rect("viewport"));
+        check(&r);
+        // A refused number stays with its reason.
+        r.frame(vec![Event::Text("x".into())]);
+        r.key(Key::Enter, Modifiers::NONE);
+        assert!(r.details() && r.field_problem().contains("not a number"));
+        r.enter(&field, "42");
+        near(r.sketch().constraints.last().expect("a size").value.expect("a value"), 42.0);
+        r.resize(width, height);
+        // Touching the panel was a wish to keep it.
+        assert!(r.details());
+        r.click("Details");
+        r.key(Key::Escape, Modifiers::NONE);
+
+        // Tapping a size in the drawing is enough to change it, and the panel goes again by itself.
+        r.click("Fit");
+        let view = r.rect("viewport");
+        assert!(!r.details());
+        r.click(&format!("mark:{id}"));
+        r.resize(width, height / 2.0);
+        check(&r);
+        r.frame(vec![Event::Text("30".into())]);
+        r.key(Key::Enter, Modifiers::NONE);
+        r.resize(width, height);
+        near(r.sketch().constraints.last().expect("a size").value.expect("a value"), 30.0);
+        assert!(!r.details());
+        assert_eq!(r.rect("viewport"), view);
+    }
+}
+
+#[test]
+fn messages_do_not_cover_the_drawing() {
+    for (width, height) in [(360.0, 740.0), (844.0, 390.0), (1280.0, 800.0)] {
+        let mut r = Robot::with_size(width, height);
+        r.new_sketch("XY");
+        r.tool("Rectangle");
+        r.put(-10.0, -10.0);
+        r.put(20.0, 15.0);
+        r.app.change_sketch(|s| {
+            s.constrain(pc_sketch::ConstraintType::Vertical, &["l1"], None);
+        });
+        r.resize(width, height);
+        assert!(r.shown.contains("Nothing was changed"));
+        assert!(!r.rect("viewport").intersects(r.rect("Close")));
+        assert!(r.rect("viewport").height() > 0.4 * height, "{}", r.rect("viewport"));
+        r.click("Close");
+        assert!(r.editor().message.is_none());
+    }
+}
+
+#[test]
+fn level_lines_are_kept_so_only_when_asked() {
+    for (width, height) in [(390.0, 844.0), (1280.0, 800.0)] {
+        let mut r = Robot::with_size(width, height);
+        r.new_sketch("XY");
+        assert!(r.app.auto_level);
+        if r.rect("Auto H/V").max.x > width {
+            let from = r.at("tool:Rectangle");
+            for _ in 0..2 {
+                r.drag(from, from - vec2(150.0, 0.0));
+            }
+            r.resize(width, height);
+        }
+        assert!(r.rect("Auto H/V").max.x <= width);
+        r.click("Auto H/V");
+        r.app.editor.as_mut().expect("a sketch").use_tool(crate::sketcher::Tool::Line);
+        r.put(5.0, 5.0);
+        r.put(20.0, 5.0);
+        r.put(20.0, 15.0);
+        assert_eq!(r.kinds(), ["fix"]);
+        r.app.editor.as_mut().expect("a sketch").use_tool(crate::sketcher::Tool::Rectangle);
+        r.put(-20.0, -20.0);
+        r.put(-10.0, -10.0);
+        assert_eq!(r.kinds(), ["fix"]);
+        assert!(r.sketch().find("l6").is_some());
+        // The choice lasts for the next sketch, until it is changed.
+        r.new_sketch_after_finishing("XY");
+        assert!(!r.app.auto_level);
+        r.app.auto_level = true;
+        r.app.editor.as_mut().expect("a sketch").use_tool(crate::sketcher::Tool::Rectangle);
+        r.put(-20.0, -20.0);
+        r.put(-10.0, -10.0);
+        assert_eq!(r.kinds(), ["fix", "horizontal", "vertical", "horizontal", "vertical"]);
+    }
+}
+
+#[test]
+fn a_phone_hides_names_too() {
+    let mut r = Robot::with_size(390.0, 844.0);
+    r.open(
+        r#"{ "format": "pocketcad", "version": 2, "requires": ["sketch"], "name": "Secret0", "root": "b", "features": [
+        { "id": "b", "type": "box", "x": 1, "y": 2, "z": 3 },
+        { "id": "Secret1", "type": "sketch", "plane": "XY", "entities": [
+          { "id": "Secret2", "type": "point", "x": 0, "y": 0 }, { "id": "Secret3", "type": "point", "x": 40, "y": 0 },
+          { "id": "Secret4", "type": "line", "a": "Secret2", "b": "Secret3" }],
+          "constraints": [{ "id": "Secret5", "type": "horizontal", "refs": ["Secret4"] }] }] }"#,
+    );
+    r.click("feature:Secret1");
+    r.click("Edit sketch");
+    r.click("Details");
+    r.click("entity:Secret4");
+    r.app.change_sketch(|s| {
+        s.constrain(pc_sketch::ConstraintType::Vertical, &["Secret4"], None);
+    });
+    r.click("Menu");
+    assert!(r.shown.contains("Secret0") && r.shown.contains("Secret4"));
+    r.app.names_hidden = true;
+    r.frame(vec![]);
+    assert!(!r.shown.contains("Secret"), "a name is in the picture");
+}

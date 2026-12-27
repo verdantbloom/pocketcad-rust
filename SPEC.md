@@ -333,7 +333,9 @@ feature N) arrives in M3.
 Entering a sketch turns the camera normal to its plane, dims the solid, and swaps the toolbar for
 sketch tools: point, line (chained), rectangle, circle, arc (centre–start–end), construction toggle,
 and constraints. Drawing snaps to existing points, to horizontal and vertical, and adds those
-constraints automatically. Dragging any point re-solves live. A dimension is
+constraints automatically, unless the switch for it is off. On small screens the tools are one row that
+scrolls sideways, hints are in a line under the drawing, and constraints and numbers are in a panel that
+folds; what a finger has to hit is at least 40 points in size. Dragging any point re-solves live. A dimension is
 edited by tapping its label. The status line shows degrees of freedom; fully constrained geometry
 changes colour; conflicting constraints are listed by name and highlighted. Leaving sketch mode with an
 open profile is allowed but shows a warning on the features that use it.

@@ -12,11 +12,15 @@ next.
 ## Sketching
 
 *New sketch* asks for a plane. Draw with the tools above the view: click, or press and drag. New points snap to round
-numbers, to points and onto curves, and level and upright lines are kept so. With *Select*, click parts to select
+numbers, to points and onto curves, and level and upright lines are kept so unless *Auto H/V* is off. With *Select*, click parts to select
 them and drag them to see what can still move; then add constraints on the left and type sizes on the right. Blue can
 move, green cannot. A change that contradicts a constraint is not made, and the message names those involved.
 *Finish sketch*, then *Pad* for a solid, or *Pocket* to cut into the result. A pocket is stored as a pad and a
 subtraction, and shown and deleted as one step. *Edit sketch* goes back at any time, and the solid follows.
+
+In a small window, such as on a phone, the drawing gets most of the screen. The tools are in a row that scrolls
+sideways, the constraints that fit the selected parts appear in the row under the drawing, and *Details* unfolds the
+panel with all constraints and numbers. Files, the name, help and feedback are in *Menu*.
 
 - [SPEC.md](SPEC.md): what gets built, milestone by milestone
 - [RESEARCH.md](RESEARCH.md): sources, and what was not verified
@@ -61,7 +65,7 @@ node tests/browser/run.mjs                      # dist/ in headless Chrome and F
 The browser test needs Node 22 or newer, Chrome, Firefox and geckodriver, and no packages. It serves `dist/`
 under the content security policy of the live site, runs every fixture in WebAssembly, opens each document through
 the file picker, edits numbers, draws and constrains a plate with a hole, pads and pockets it with the mouse and with
-touches, reads back the saved files and STLs, and fails on any message in Chrome's console.
+touches, checks the sketch layout at 360 by 740, 390 by 844 and 844 by 390, reads back the saved files and STLs, and fails on any message in Chrome's console.
 
 After a change of dependencies, `node tools/licences.mjs` updates the notices and fails when a package is not
 under a permissive licence.
