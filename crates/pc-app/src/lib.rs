@@ -8,6 +8,7 @@ mod field;
 mod panels;
 mod platform;
 mod render;
+mod rim_panel;
 mod sketch_panel;
 mod sketch_phone;
 mod sketcher;

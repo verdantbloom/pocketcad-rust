@@ -6,7 +6,8 @@
 
 Track: FreeCAD-style parametric CAD, written in Rust, compiled to WebAssembly, running in the browser.
 Status, 27 December 2026: M0 is built, and of M2 everything but revolve, cone and torus, on version 2 of the shared
-format with the `sketch` capability. Undo and redo of M1 are built too. The rest is a plan. Where this text says
+format with the `sketch` and `rims` capabilities: corners of a sketch and outlines of a prism can be rounded and
+bevelled. Undo and redo of M1 are built too. The rest is a plan. Where this text says
 "SHARED", the shared format has since decided; section 3 of ../SPEC.md is what the code follows.
 Companion files: `RESEARCH.md` (evidence, with what is and is not verified) and `SHARED.md` (requests
 to the shared document format). The seed is `../SPEC.md` ("v1"); this app must always open v1 documents.
@@ -66,10 +67,11 @@ and the 3D-printing use case. No usage survey was found, so the ordering is judg
 | P2 | Named parameters and expressions | M3 |
 | P2 | Datum planes; sketch on a planar face (face tags) | M3 |
 | P2 | Linear and polar pattern, mirror; scale in transform | M3 |
-| P2 | Sketch tools: fillet and chamfer of corners, offset, trim; SVG and DXF sketch import/export | M3 |
+| P2 | Sketch tools: fillet and chamfer of corners (built), offset, trim; SVG and DXF sketch import/export | M3 |
 | P2 | Evaluation off the main thread; incremental rebuild; installable offline (PWA) | M4 |
 | P3 | Measure tool (distance, angle), section view, per-feature colour, thumbnails | M5 |
-| P3 | 3D edge fillet and chamfer; STEP export and import | M6 (gated spike) |
+| P2 | Round and bevel of the outline of a prism (`rims`) | built |
+| P3 | Fillet and chamfer of any 3D edge; STEP export and import | M6 (gated spike) |
 | P4 | Shell, loft, sweep, hole helper, text in sketches, splines and ellipses | after M6, unscheduled |
 
 ---
@@ -121,8 +123,9 @@ triangle meshes.** A B-rep kernel is not on the main line.
 
 ### 4.3 What this costs
 
-- **No 3D edge fillets or chamfers** on the main line. Mitigation: fillet and chamfer sketch corners
-  before padding (M3), which covers a large share of printed-part needs. True 3D fillets wait for M6.
+- **No fillets or chamfers of arbitrary 3D edges** on the main line. Instead sketch corners are cut before padding, and
+  the outline of a box, cylinder, extrusion or pad at its ends or sketch plane (§5.6), which covers a large share of
+  printed-part needs. Edges that a boolean made wait for M6.
 - **No STEP export of exact geometry.** STEP is deferred to M6.
 - Curves are faceted. Mitigation: a document tolerance (default chord error 0.02 mm, SHARED B3) and
   smooth shading from analytic normals where the generating feature is known.
@@ -271,6 +274,19 @@ Evaluation  { per_feature: Map<FeatureId, Result<Arc<Shape>, FeatureError>>, roo
   constraint is deleted: the app cannot know what it would break.
 - Measured on 27 December 2026 on the development machine, native release build, other work running: 6 to 7 ms for
   one step of a drag with 100 constraints in one group. Not measured in a browser.
+
+### 5.6 Rounded and bevelled edges (built)
+
+- The rules are in ../SPEC.md. `pc-sketch::corner` plans a corner cut; `pc-eval::rims` builds a prism with all its
+  rounds and bevels at once, as sections stacked along its axis, without a boolean. The two end faces are triangulated
+  separately, since they differ. Sections must keep their edges and stay nested, or the step has the fault `E_RIM`.
+- A size that does not fit and a name that is gone are faults of evaluation, not of reading: the file opens, the step
+  shows the reason, and steps that need it are marked as waiting.
+- A new round or bevel goes on the last one of the same prism, before any boolean that uses it. For a pad used by a
+  boolean the panel looks at the solids around the outline to see which ends are edges of the part, and whether the
+  sketch lies on a face, which an opening or a foot needs. This is a sampling of points and only decides what is
+  offered, never what is stored.
+- New steps start at 2 mm, or the largest usual size below that which fits, and take the whole outlines that are free.
 
 ---
 
@@ -580,7 +596,7 @@ owner's call.
 | manifold-rust misbehaves on wasm32 or on a case we need (flush faces) | medium | blocks M0/M1 | M0 runs the fixtures in both browsers first; `Auto`/robust engine as a second attempt; `Kernel` trait allows a swap; vendored source allows a local fix |
 | manifold-rust is abandoned or changes licence | low–medium | long-term | exact pin, vendored copy, Apache-2.0 already granted for the pinned version |
 | The pinned set (eframe 0.38.1 + wasm-bindgen 0.2.130 + manifold-rust) does not resolve or build | medium | delays M0 | allowed fallback: let trunk fetch the wasm-bindgen CLI that the lockfile needs (one download, owner's approval) |
-| No 3D fillets disappoints users expecting FreeCAD parity | high | perception | say so plainly in the app; sketch-corner fillets in M3; M6 spike |
+| No 3D fillets disappoints users expecting FreeCAD parity | high | perception | say so plainly in the app; sketch corners and prism outlines are built; M6 spike |
 | Faceted curves look or measure wrong | medium | quality | tolerance setting, smooth normals, volume shown with the tolerance stated |
 | Face references break after edits (topological naming) | medium | M3 | tags derive from generating features, planar faces only, explicit error state; geometric fallback |
 | egui on phones: text entry, small targets, no screen-reader support | high | usability, accessibility | in-app keypad, phone layout, DOM overlay for names; DOM-UI rewrite of the panels kept as a costed option |

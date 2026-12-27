@@ -20,8 +20,8 @@ use crate::{App, Platform, strings, theme};
 /// Steps of a full circle, as for the solids of version 1.
 const SEGMENTS: u32 = 32;
 /// How near to something a click must be, in screen points.
-const REACH_MOUSE: f32 = 8.0;
-const REACH_TOUCH: f32 = 18.0;
+pub(crate) const REACH_MOUSE: f32 = 8.0;
+pub(crate) const REACH_TOUCH: f32 = 18.0;
 /// The smallest step new points snap to, in screen points.
 const SNAP: f64 = 5.0;
 

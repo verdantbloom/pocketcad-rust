@@ -55,6 +55,11 @@ pub fn set_touch(ui: &mut egui::Ui, on: bool) {
     }
 }
 
+/// Makes everything in this part of the window large enough for fingers.
+pub fn touch_here(ui: &mut egui::Ui) {
+    space(ui.style_mut(), true);
+}
+
 pub fn is_touch(ui: &egui::Ui) -> bool {
     ui.spacing().interact_size.y >= FINGER
 }

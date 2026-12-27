@@ -8,11 +8,11 @@ import { join } from 'node:path';
 const polygon = (r) => 16 * r * r * Math.sin(Math.PI / 16);
 
 /** In the page: keeps the text of the file that Save makes, whatever the browser does with the download. */
-const CATCH = `{
+export const CATCH = `{
   const make = URL.createObjectURL.bind(URL);
   URL.createObjectURL = (blob) => { window.savedFile = blob.text(); return make(blob); };
 }`;
-const DROP = (text) => `{
+export const DROP = (text) => `{
   const data = new DataTransfer();
   data.items.add(new File([${JSON.stringify(text)}], 'again.pcad'));
   document.getElementById('app').dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));

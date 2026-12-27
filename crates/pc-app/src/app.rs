@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use egui::scroll_area::{DragScroll, ScrollSource};
 use egui::{CentralPanel, Key, Modifiers, Panel, Rect, ScrollArea, Ui};
-use pc_doc::{Diagnostic, Document, Refused};
+use pc_doc::{Diagnostic, Document, Refused, Shape};
 use pc_eval::{Evaluation, Evaluator};
 use pc_kernel::ManifoldKernel;
 use serde_json::{Value, json};
@@ -10,6 +11,7 @@ use web_time::Instant;
 
 use crate::display::DisplayMesh;
 use crate::field::{self, Drafts, Target};
+use crate::rim_panel::Spots;
 use crate::sketch_phone::{Details, LOW};
 use crate::sketcher::Editor;
 use crate::viewport::Viewport;
@@ -51,6 +53,11 @@ pub struct App<P> {
     pub(crate) selected: usize,
     evaluator: Evaluator<ManifoldKernel>,
     pub(crate) result: Evaluation,
+    /// Looks at solids other than the result, without making the result slower.
+    pub(crate) probe: Evaluator<ManifoldKernel>,
+    pub(crate) spots: Option<Spots>,
+    /// Whether the window is as small as on a phone.
+    pub(crate) small: bool,
     /// How long the last evaluation took.
     pub(crate) millis: f64,
     pub(crate) drafts: Drafts,
@@ -83,6 +90,9 @@ impl<P: Platform> App<P> {
             selected: 0,
             evaluator: Evaluator::new(ManifoldKernel),
             result: Evaluation::default(),
+            probe: Evaluator::new(ManifoldKernel),
+            spots: None,
+            small: false,
             millis: 0.0,
             drafts: Drafts::new(),
             viewport: Viewport::default(),
@@ -106,6 +116,7 @@ impl<P: Platform> App<P> {
         self.shortcuts(ui);
 
         let small = ui.available_width() < NARROW || ui.available_height() < LOW;
+        self.small = small;
         let phone = small && self.editor.is_some();
         theme::set_touch(ui, phone);
         if phone {
@@ -120,7 +131,11 @@ impl<P: Platform> App<P> {
             if self.editor.is_some() {
                 self.canvas(ui, &response);
             } else {
-                self.problems(ui, rect);
+                self.pick_edges(ui, &response);
+                // On a small screen they are in the panel.
+                if !self.small {
+                    self.problems(ui, rect);
+                }
             }
         });
         self.dialogs(ui);
@@ -136,7 +151,11 @@ impl<P: Platform> App<P> {
         if ui.available_width() < NARROW {
             let height = ui.available_height();
             Panel::bottom("sheet").exact_size(height * 0.45).show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                // A finger at the edge moves the panel too, not the bar, which would go the other way.
+                let source =
+                    ScrollSource { scroll_bar: false, drag: DragScroll::Always, ..Default::default() };
+                ScrollArea::vertical().scroll_source(source).auto_shrink(false).show(ui, |ui| {
+                    theme::touch_here(ui);
                     self.left_side(ui);
                     ui.separator();
                     self.right_side(ui);
@@ -254,6 +273,7 @@ impl<P: Platform> App<P> {
         self.selected = doc.position(doc.root()).unwrap_or(0);
         self.saved = doc.clone();
         self.doc = doc;
+        self.spots = None;
         self.unsaved = false;
         self.undo.clear();
         self.redo.clear();
@@ -297,6 +317,7 @@ impl<P: Platform> App<P> {
 
     /// Follows a change of the document.
     fn changed(&mut self, before: &Document) {
+        self.spots = None;
         self.unsaved = self.doc != self.saved;
         if self.doc.features() == before.features() && self.doc.root() == before.root() {
             self.platform.keep_copy(&self.doc.to_text(), self.unsaved);
@@ -335,13 +356,21 @@ impl<P: Platform> App<P> {
             Target::Sketch { feature, id, field } => {
                 field::parse_number(text).ok_or_else(|| strings::not_a_number(text)).and_then(|n| {
                     let set = self.doc.with_sketch(*feature, |s| s.set(id, field, pc_doc::number_to_json(n)));
-                    set.map_err(|refused| {
+                    let set = set.map_err(|refused| {
                         let sketch = self.doc.sketch(*feature).expect("a sketch");
                         if let (Some(editor), Refused::Conflicting(ids)) = (&mut self.editor, &refused) {
                             editor.blamed.clone_from(ids);
                         }
                         strings::refused(sketch, &refused)
-                    })
+                    })?;
+                    // A corner cannot be larger than its lines.
+                    let before = self.doc.sketch(*feature).expect("a sketch");
+                    let after = set.sketch(*feature).expect("still a sketch");
+                    let over = before.find_constraint(id).and_then(|k| after.overrun(before, k));
+                    match over {
+                        Some(line) => Err(strings::overrun(&before.entities[line].id)),
+                        None => Ok(set),
+                    }
                 })
             }
         };
@@ -372,8 +401,15 @@ impl<P: Platform> App<P> {
     pub(crate) fn delete_selected(&mut self) {
         // The positions of the other steps change.
         self.drafts.retain(|target, _| *target == Target::Name);
+        let under = match &self.doc.features()[self.selected].shape {
+            Shape::Rim(_) => {
+                self.doc.chain(self.selected).map(|(prism, _)| self.doc.features()[prism].id.clone())
+            }
+            _ => None,
+        };
         if self.apply(self.doc.without(self.selected)) {
-            self.selected = self.doc.position(self.doc.root()).unwrap_or(0);
+            let next = under.and_then(|id| self.doc.position(&id)).map(|i| self.shown_as(i));
+            self.selected = next.or_else(|| self.doc.position(self.doc.root())).unwrap_or(0);
             self.show_outline();
         }
     }
@@ -458,6 +494,7 @@ impl<P: Platform> App<P> {
             "redo": self.redo.len(),
             "details": self.places.contains_key("details"),
             "auto_level": self.auto_level,
+            "selected": self.doc.features()[self.selected].id,
             "sketch": self.editor.as_ref().map(|e| e.snapshot(&self.viewport)),
         })
         .to_string()

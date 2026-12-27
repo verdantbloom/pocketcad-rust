@@ -1,7 +1,7 @@
 //! What each part of the window shows.
 
 use egui::{Align, ComboBox, Frame, Grid, Id, Layout, Modal, Rect, Response, RichText, Ui, UiBuilder};
-use pc_doc::{BooleanOp, Document, FeatureType, Shape};
+use pc_doc::{BooleanOp, Cut, Document, FeatureType, Rim, Shape};
 use pc_sketch::Plane;
 use serde_json::json;
 
@@ -169,10 +169,15 @@ impl<P: Platform> App<P> {
     }
 
     pub(crate) fn feature_list(&mut self, ui: &mut Ui) {
+        if self.small {
+            for p in &self.result.problems {
+                ui.colored_label(theme::error(ui.visuals()), self.words(&p.message));
+            }
+        }
         ui.add_space(4.0);
         ui.heading(strings::FEATURES);
         let failed = |id: &str| self.result.problems.iter().any(|p| p.feature.as_deref() == Some(id));
-        let rows: Vec<(usize, String, String, bool)> = self
+        let mut rows: Vec<(usize, String, String, bool)> = self
             .doc
             .features()
             .iter()
@@ -181,6 +186,9 @@ impl<P: Platform> App<P> {
             .map(|(i, f)| {
                 let tool = self.doc.pocket(i).map(|pad| self.doc.features()[pad].id.as_str());
                 let mut text = format!("{}  {}", self.name(&f.id), self.kind(i));
+                if matches!(f.shape, Shape::Rim(_)) {
+                    text.insert_str(0, "  · ");
+                }
                 let state = if failed(&f.id) || tool.is_some_and(failed) {
                     strings::FAILED
                 } else if self.result.blocked.contains(&f.id) {
@@ -195,6 +203,11 @@ impl<P: Platform> App<P> {
                 (i, f.id.clone(), text, !state.is_empty())
             })
             .collect();
+        // The rounds and bevels of a pocket stand under it, though they come before it in the file.
+        rows.sort_by_key(|(i, ..)| match self.pocket_of(*i) {
+            Some(pocket) if pocket != *i => (pocket, *i + 1),
+            _ => (*i, 0),
+        });
         for (index, id, text, bad) in rows {
             let mut text = RichText::new(text);
             if bad {
@@ -295,6 +308,12 @@ impl<P: Platform> App<P> {
             }
             (Shape::Transform { translate, .. }, "translate") => axis(translate),
             (Shape::Transform { rotate, .. }, "rotate") => axis(rotate),
+            (Shape::Rim(Rim { cut: Cut::Round { r, .. }, .. }), "r") => Some(*r),
+            (Shape::Rim(Rim { cut: Cut::Round { segments, .. }, .. }), "segments") => {
+                Some(f64::from(*segments))
+            }
+            (Shape::Rim(Rim { cut: Cut::Bevel { d, .. }, .. }), "d") => Some(*d),
+            (Shape::Rim(Rim { cut: Cut::Bevel { d2, .. }, .. }), "d2") => Some(*d2),
             _ => None,
         }
     }
@@ -314,7 +333,22 @@ impl<P: Platform> App<P> {
 
     /// Is this step shown as part of the pocket after it?
     fn in_pocket(&self, index: usize) -> bool {
-        self.doc.pocket(index + 1) == Some(index)
+        self.pocket_of(index).and_then(|pocket| self.doc.pocket(pocket)) == Some(index)
+    }
+
+    /// The pocket that a pad, or a round or bevel on it, belongs to.
+    fn pocket_of(&self, index: usize) -> Option<usize> {
+        let features = self.doc.features();
+        let mut at = index;
+        while let Shape::Pad { .. } | Shape::Rim(_) = features.get(at)?.shape {
+            at += 1;
+        }
+        self.doc.pocket(at).filter(|pad| *pad <= index).map(|_| at)
+    }
+
+    /// The step that stands for this one in the list.
+    pub(crate) fn shown_as(&self, index: usize) -> usize {
+        if self.in_pocket(index) { self.pocket_of(index).unwrap_or(index) } else { index }
     }
 
     fn kind(&self, index: usize) -> &'static str {
@@ -334,9 +368,11 @@ impl<P: Platform> App<P> {
     }
 
     pub(crate) fn properties(&mut self, ui: &mut Ui) {
-        let feature = self.doc.features()[self.selected].clone();
+        let selected = self.selected;
+        let feature = self.doc.features()[selected].clone();
         ui.add_space(4.0);
         ui.heading(format!("{}  {}", self.name(&feature.id), self.kind(self.selected)));
+        self.step_problems(ui, &feature.id);
         ui.add_space(4.0);
         match &feature.shape {
             Shape::Box { .. } => {
@@ -388,7 +424,23 @@ impl<P: Platform> App<P> {
                 self.pad_rows(ui, self.selected);
                 self.edit_sketch_button(ui, sketch);
             }
+            Shape::Rim(rim) => self.rim_rows(ui, rim),
+        }
+        if self.selected != selected {
+            // A button has led to another step.
+            return;
+        }
+        match &feature.shape {
             Shape::Rim(_) => {}
+            shape if shape.is_prism() => self.edge_buttons(ui, self.selected),
+            shape => match self.doc.pocket(self.selected) {
+                Some(pad) => self.edge_buttons(ui, pad),
+                None => {
+                    ui.add_space(8.0);
+                    ui.strong(strings::EDGES);
+                    ui.weak(strings::no_edges(shape.feature_type()));
+                }
+            },
         }
         ui.add_space(8.0);
         if self.doc.root() == feature.id {
@@ -399,8 +451,24 @@ impl<P: Platform> App<P> {
         }
     }
 
+    /// What is wrong with this step, or that another one keeps it from being built.
+    fn step_problems(&mut self, ui: &mut Ui, id: &str) {
+        let pad = self.doc.pocket(self.selected).map(|pad| self.doc.features()[pad].id.clone());
+        let colour = theme::error(ui.visuals());
+        let mut own = false;
+        for p in &self.result.problems {
+            if p.feature.as_deref().is_some_and(|f| f == id || Some(f) == pad.as_deref()) {
+                ui.colored_label(colour, self.words(&p.message));
+                own = true;
+            }
+        }
+        if !own && self.result.blocked.iter().any(|b| b == id) {
+            ui.colored_label(colour, strings::IS_BLOCKED);
+        }
+    }
+
     /// The way back to the sketch a pad is made from.
-    fn edit_sketch_button(&mut self, ui: &mut Ui, sketch: &str) {
+    pub(crate) fn edit_sketch_button(&mut self, ui: &mut Ui, sketch: &str) {
         if self.button(ui, strings::EDIT_SKETCH)
             && let Some(index) = self.doc.position(sketch)
         {
@@ -463,7 +531,9 @@ impl<P: Platform> App<P> {
         let solid = !matches!(self.doc.features()[self.selected].shape, Shape::Pad { .. });
         let earlier = self.doc.features()[..self.selected].iter().enumerate();
         let fits = |i: usize, f: &pc_doc::Feature| {
-            f.shape.is_solid() == solid && !self.in_pocket(i) && !used.contains(&f.id)
+            f.shape.is_solid() == solid
+                && self.pocket_of(i).is_none_or(|pocket| pocket == i)
+                && !used.contains(&f.id)
         };
         earlier.filter(|(i, f)| fits(*i, f)).map(|(_, f)| f.id.clone()).collect()
     }

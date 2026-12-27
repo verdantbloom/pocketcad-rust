@@ -1,10 +1,11 @@
 //! Every text of the interface. Messages about documents come from the crates below.
 
-use pc_doc::{FeatureType, Refused};
-use pc_sketch::{Constraint, ConstraintType, EntityKind, Plane, Sketch};
+use pc_doc::{CornerRefused, Document, FeatureType, Place, Refused, Shape};
+use pc_sketch::{Constraint, ConstraintType, CornerFault, EntityKind, Plane, Sketch};
 
 use crate::app::messages;
 use crate::panels::show_number;
+use crate::rim_panel::Role;
 use crate::sketcher::Tool;
 
 pub const NEW: &str = "New";
@@ -61,6 +62,32 @@ pub const LOCKED: &str = "This sketch has a constraint of a kind this app does n
     changed. Delete that constraint, marked Unknown in the list, to edit the sketch.";
 pub const TOO_SMALL: &str =
     "This size is 0 now. Use \"Same place\" or \"On curve\" instead, or move the parts apart first.";
+pub const ROUND: &str = "Round";
+pub const BEVEL: &str = "Bevel";
+pub const ROUND_CORNER: &str = "Round corner";
+pub const BEVEL_CORNER: &str = "Bevel corner";
+pub const CORNER_NEEDS: &str = "Select two lines that meet, or the point where they meet.";
+pub const EDGES: &str = "Round or bevel edges";
+pub const EDGES_TAKEN: &str = "done already";
+pub const UPRIGHT_EDGES: &str = "Upright edges are rounded as corners of a sketch, before it is padded.";
+pub const OTHER_OPENINGS: &str = "The opening can be done where the sketch lies on the face. For the far end of a hole \
+    that goes through, make a second pocket from there.";
+pub const NO_OPENING: &str = "The opening cannot be rounded here, because the sketch does not lie on the face that \
+    the pocket opens in. Move the sketch to that face with its offset.";
+pub const NO_FOOT: &str =
+    "The foot cannot be rounded here, because the sketch does not lie on a face of the part.";
+pub const NOT_ROUNDED: &str = "This edge cannot be rounded or bevelled";
+pub const RADIUS: &str = "Radius";
+pub const STEPS: &str = "Steps";
+pub const ALONG_FACE: &str = "Into face";
+pub const ALONG_WALL: &str = "Along wall";
+pub const WHERE: &str = "Where";
+pub const WHICH: &str = "Which edges";
+pub const SINGLE_SIDES: &str = "Choose single sides";
+pub const NO_OUTLINE: &str = "There is no outline to choose from until the sketch is closed.";
+pub const ONE_EDGE: &str = "At least one edge has to stay chosen. To take them all away, delete this step.";
+pub const PICK_EDGES: &str = "Or click the edges in the view.";
+pub const IS_BLOCKED: &str = "This step waits for one before it that has an error.";
 pub const RESULT: &str = "result";
 pub const SET_ROOT: &str = "Show as result";
 pub const IS_ROOT: &str = "This step is the result: it is shown and exported.";
@@ -115,6 +142,91 @@ pub fn feature_type(kind: FeatureType) -> &'static str {
         FeatureType::Round => "Round",
         FeatureType::Bevel => "Bevel",
     }
+}
+
+/// Why the edges of a step cannot be rounded.
+pub fn no_edges(kind: FeatureType) -> &'static str {
+    match kind {
+        FeatureType::Sphere => "A sphere has no edges to round.",
+        FeatureType::Transform => {
+            "Edges cannot be rounded after a move. Select the step that was moved, and do it there."
+        }
+        _ => {
+            "Edges made by joining or cutting cannot be rounded here. Select the box, pad, pocket or other step \
+             with the outline, and do it there: for a pocket its opening and floor, for a joined pad its foot."
+        }
+    }
+}
+
+/// Where on an outline, for what the solid is used for.
+pub fn place(role: Role, at: Place, plane: Plane) -> &'static str {
+    match (role, at) {
+        (Role::Cutter, Place::Mouth | Place::Foot) => "Pocket opening",
+        (Role::Cutter, _) => "Pocket floor",
+        (Role::Boss, Place::Mouth | Place::Foot) => "Foot, where it meets the part",
+        (_, Place::Mouth) => "Plane of the sketch, wider above",
+        (_, Place::Foot) => "Plane of the sketch, wider below",
+        (_, end) => match (plane, end == Place::Top) {
+            (Plane::XY, true) => "Top",
+            (Plane::XY, false) => "Bottom",
+            (Plane::XZ, true) => "End toward -Y",
+            (Plane::XZ, false) => "End toward +Y",
+            (Plane::YZ, true) => "End toward +X",
+            (Plane::YZ, false) => "End toward -X",
+        },
+    }
+}
+
+/// A side of an outline, from its name in the file. `show` hides names when they must not be seen.
+pub fn side(doc: &Document, prism: usize, name: &str, show: impl Fn(&str) -> String) -> String {
+    match &doc.features()[prism].shape {
+        Shape::Pad { sketch, .. } => {
+            let sketch = doc.position(sketch).and_then(|i| doc.sketch(i));
+            let kind = sketch.and_then(|s| Some(entity(&s.entities[s.find(name)?].kind))).unwrap_or(UNKNOWN);
+            format!("{kind} {}", show(name))
+        }
+        Shape::Extrude { .. } => format!("Side {}", name.parse::<u32>().map_or(0, |n| n + 1)),
+        Shape::Box { .. } => {
+            let (axis, sign) = name.split_at(1);
+            format!("Side toward {sign}{}", axis.to_uppercase())
+        }
+        _ => "Side".into(),
+    }
+}
+
+/// A whole outline, known by one of its sides.
+pub fn outline(hole: bool, side: &str, count: usize) -> String {
+    let what = if hole { "Hole" } else { "Outline" };
+    if count > 1 { format!("{what} with {side}") } else { format!("{what}: {side}") }
+}
+
+/// Why a corner of a sketch was not rounded or bevelled.
+pub fn corner_refused(sketch: &Sketch, why: &CornerRefused) -> String {
+    let fault = match why {
+        CornerRefused::Other(refused) => return self::refused(sketch, refused),
+        CornerRefused::Fault(fault) => fault,
+    };
+    match fault {
+        CornerFault::Locked => LOCKED,
+        CornerFault::Unsolved => {
+            "Nothing was changed: the sketch does not meet its constraints. Change a size to solve it first."
+        }
+        CornerFault::Corner => {
+            "Nothing was changed: this is no corner of two lines. Choose two lines that end in the same point, where \
+             no other line or arc ends. Construction lines do not count."
+        }
+        CornerFault::Angle => "Nothing was changed: these lines are nearly in line, so there is no corner to cut.",
+        CornerFault::Size => "Nothing was changed: the size is too large, or the lines are too short for it.",
+        CornerFault::Tangent => {
+            "Nothing was changed: a tangent constraint holds this corner. Delete that constraint first."
+        }
+    }
+    .into()
+}
+
+/// A new size of a corner that is too large.
+pub fn overrun(line: &str) -> String {
+    format!("Nothing was changed: this is too large for the line \"{line}\".")
 }
 
 pub fn not_opened(name: &str) -> String {

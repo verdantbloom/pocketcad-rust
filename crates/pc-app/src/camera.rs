@@ -111,6 +111,15 @@ impl Camera {
         self.height = (bounds.diagonal() * 1.1 / aspect.min(1.0)).clamp(1e-3, 1e7);
     }
 
+    /// Where a point is in the view, -1..1 across its height, or None when it is behind the eye.
+    pub fn project(&self, p: Vec3) -> Option<[f64; 2]> {
+        let offset = sub(p, self.target);
+        let [x, y, z] = self.axes().map(|axis| dot(axis, offset) * 2.0 / self.height);
+        let distance = 1.0 / HALF_TAN;
+        let by = if self.perspective { distance / (distance - z) } else { 1.0 };
+        (by > 0.0 && by.is_finite()).then_some([x * by, y * by])
+    }
+
     /// Column-major matrix from millimetres relative to `origin` to clip space. Everything within
     /// `radius` of the target is between the near and far planes (in perspective, if in front of the eye).
     pub fn matrix(&self, origin: Vec3, radius: f64, aspect: f64) -> [f32; 16] {
@@ -167,6 +176,8 @@ mod tests {
             let at = project(&c, c.target, 1.5);
             near(at, [0.0; 3]);
             let [_, up, back] = c.axes();
+            let [x, y] = c.project([8.0, 1.0, 9.0]).expect("in front");
+            near([x / 1.5, y, 0.0], project(&c, [8.0, 1.0, 9.0], 1.5));
             let closer = project(&c, std::array::from_fn(|k| c.target[k] + back[k]), 1.5);
             assert!(closer[2] < at[2]);
             assert!(at[2].abs() < 1.0);

@@ -1,9 +1,12 @@
 //! The panels around an open sketch, and what is done with a finished one.
 
 use egui::{Button, ComboBox, Panel, RichText, ScrollArea, Ui};
-use pc_doc::BooleanOp;
+use pc_doc::{BooleanOp, CornerRefused};
 use pc_geom::Aabb;
-use pc_sketch::{ConstraintType, EntityKind, Plane, SAME, SOLVED, Sketch, ValueRule, profile};
+use pc_sketch::{
+    ConstraintType, CornerCut, CornerFault, EntityKind, Plane, SAME, SOLVED, Sketch, ValueRule, corner_size,
+    profile,
+};
 use serde_json::json;
 
 use crate::app::Dialog;
@@ -15,6 +18,8 @@ use crate::{App, Platform, strings, theme};
 /// Height of a new pad, and depth of a new pocket.
 const HEIGHT: f64 = 10.0;
 const DEPTH: f64 = 5.0;
+/// Steps of a new arc in a corner.
+const CORNER_STEPS: u32 = 8;
 /// How far the tool of a pocket sticks out of the part, so that it does not end exactly on its face.
 const OUT: f64 = 1.0;
 
@@ -184,6 +189,93 @@ impl<P: Platform> App<P> {
         ui.add_space(4.0);
         ui.heading(strings::ADD_CONSTRAINT);
         ui.horizontal_wrapped(|ui| self.constraint_choice(ui, true));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| self.corner_buttons(ui, true));
+    }
+
+    /// The two lines of the selected corner: chosen themselves, or by a point they share. Two points in one place
+    /// count as one. None when that is not what is selected; a point where the ends are not of two lines gives none.
+    fn chosen_corner(&self) -> Option<Option<[usize; 2]>> {
+        let editor = self.editor.as_ref()?;
+        let sketch = self.doc.sketch(editor.feature)?;
+        let chosen: Vec<usize> = editor.selection.iter().filter_map(|id| sketch.find(id)).collect();
+        let is_line = |e: &usize| matches!(sketch.entities[*e].kind, EntityKind::Line { .. });
+        match chosen[..] {
+            [a, b] if is_line(&a) && is_line(&b) => Some(Some([a, b])),
+            [p] if matches!(sketch.entities[p].kind, EntityKind::Point { .. }) => {
+                let joined = |k: &&pc_sketch::Constraint| {
+                    k.kind == Some(ConstraintType::Coincident) && k.driving && k.refs.contains(&p)
+                };
+                let mut points: Vec<usize> =
+                    sketch.constraints.iter().filter(joined).flat_map(|k| k.refs.clone()).collect();
+                points.push(p);
+                let ends = |e: &usize| {
+                    let e = &sketch.entities[*e];
+                    !e.construction
+                        && e.kind.ends().is_some_and(|ends| ends.iter().any(|q| points.contains(q)))
+                };
+                let curves: Vec<usize> = (0..sketch.entities.len()).filter(ends).collect();
+                match curves[..] {
+                    [] | [_] => None,
+                    [a, b] if is_line(&a) && is_line(&b) => Some(Some([a, b])),
+                    _ => Some(None),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Rounds or bevels the selected corner. Without `all`, the buttons are there only for a corner. Returns whether
+    /// one is selected.
+    pub(crate) fn corner_buttons(&mut self, ui: &mut Ui, all: bool) -> bool {
+        let corner = self.chosen_corner();
+        if corner.is_none() && !all {
+            return false;
+        }
+        for (text, name, round) in
+            [(strings::ROUND_CORNER, "corner:round", true), (strings::BEVEL_CORNER, "corner:bevel", false)]
+        {
+            let response = ui.add_enabled(corner.is_some(), Button::new(text));
+            self.note(name, &response);
+            let response = response.on_hover_text(strings::CORNER_NEEDS);
+            if response.on_disabled_hover_text(strings::CORNER_NEEDS).clicked() {
+                self.cut_corner(ui, corner.flatten(), round);
+            }
+        }
+        corner.is_some()
+    }
+
+    fn cut_corner(&mut self, ui: &Ui, lines: Option<[usize; 2]>, round: bool) {
+        self.use_drafts();
+        let Some(editor) = &mut self.editor else { return };
+        let feature = editor.feature;
+        let Some(sketch) = self.doc.sketch(feature) else { return };
+        let result = match lines {
+            None => Err(CornerRefused::Fault(CornerFault::Corner)),
+            Some(lines) => {
+                // The size counts only when there is a corner to cut.
+                let size = corner_size(sketch, lines, round).unwrap_or(1.0);
+                let cut = if round {
+                    CornerCut::Fillet { r: size, segments: CORNER_STEPS }
+                } else {
+                    CornerCut::Chamfer { d: size, d2: size }
+                };
+                self.doc.with_corner(feature, lines.map(|l| sketch.entities[l].id.as_str()), cut)
+            }
+        };
+        match result {
+            Ok((doc, corner)) => {
+                self.set(doc);
+                let id = corner.sizes[0].clone();
+                if let Some(editor) = &mut self.editor {
+                    editor.selection = vec![id.clone()];
+                }
+                field::focus(ui, &Target::Sketch { feature, id, field: "value" });
+            }
+            Err(why) => {
+                editor.message = Some(Message { text: strings::corner_refused(sketch, &why), offer: None });
+            }
+        }
     }
 
     /// Buttons for the constraints that fit the selected parts, and disabled ones for the others when `all` are
@@ -398,27 +490,31 @@ impl<P: Platform> App<P> {
         }
     }
 
-    /// The properties of a sketch that is not open.
+    /// The properties of a sketch that is not open. What comes next is first, to be in reach on a phone.
     pub(crate) fn finished_sketch(&mut self, ui: &mut Ui, sketch: &Sketch) {
-        self.plane_rows(ui, self.selected, sketch);
-        ui.add_space(4.0);
-        if self.button(ui, strings::EDIT_SKETCH) {
-            self.edit_sketch(self.selected);
-            return;
-        }
-        ui.add_space(4.0);
-        for (text, help, op) in [
-            (strings::PAD, strings::PAD_HELP, None),
-            (strings::PAD_JOIN, strings::PAD_JOIN_HELP, Some(BooleanOp::Union)),
-            (strings::POCKET, strings::POCKET_HELP, Some(BooleanOp::Subtract)),
-        ] {
-            // Without a result there is nothing to join or to cut.
-            let can = op.is_none() || self.result.solid.is_some();
-            let response = ui.add_enabled(can, Button::new(text)).on_hover_text(help);
-            self.note(text, &response);
-            if response.clicked() {
-                self.pad(op);
+        let index = self.selected;
+        ui.horizontal_wrapped(|ui| {
+            if self.button(ui, strings::EDIT_SKETCH) {
+                self.edit_sketch(index);
+                return;
             }
+            for (text, help, op) in [
+                (strings::PAD, strings::PAD_HELP, None),
+                (strings::PAD_JOIN, strings::PAD_JOIN_HELP, Some(BooleanOp::Union)),
+                (strings::POCKET, strings::POCKET_HELP, Some(BooleanOp::Subtract)),
+            ] {
+                // Without a result there is nothing to join or to cut.
+                let can = op.is_none() || self.result.solid.is_some();
+                let response = ui.add_enabled(can, Button::new(text)).on_hover_text(help);
+                self.note(text, &response);
+                if response.clicked() {
+                    self.pad(op);
+                }
+            }
+        });
+        if self.selected == index && self.editor.is_none() {
+            ui.add_space(4.0);
+            self.plane_rows(ui, index, sketch);
         }
     }
 

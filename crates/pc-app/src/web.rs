@@ -262,6 +262,12 @@ pub fn check_solve_fixture(case: &str) -> String {
     verdict(conformance::check_solve(case))
 }
 
+/// Runs one shared fixture of a rounded or bevelled sketch corner, in the same way.
+#[wasm_bindgen]
+pub fn check_corner_fixture(case: &str) -> String {
+    verdict(conformance::check_corner(case))
+}
+
 fn verdict(result: Result<String, String>) -> String {
     match result {
         Ok(line) => format!("pass {line}"),

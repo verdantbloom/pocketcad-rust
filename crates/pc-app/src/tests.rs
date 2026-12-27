@@ -1117,3 +1117,324 @@ fn a_phone_hides_names_too() {
     r.frame(vec![]);
     assert!(!r.shown.contains("Secret"), "a name is in the picture");
 }
+
+// ----------------------------------------------------------------------------- rounded and bevelled edges
+
+/// What rounding takes from a rectangle of a by b at one end, or adds around it when `out` is -1: the difference to
+/// the rectangle, summed over the straight pieces of the rim.
+fn rim_volume(a: f64, b: f64, out: f64, rim: &[[f64; 2]]) -> f64 {
+    let area = |x: f64| (a * b - (a - 2.0 * out * x) * (b - 2.0 * out * x)) * out;
+    let piece = |p: [f64; 2], q: [f64; 2]| {
+        // The area is quadratic in between, for which Simpson's rule is exact.
+        (area(p[0]) + 4.0 * area((p[0] + q[0]) / 2.0) + area(q[0])) / 6.0 * (p[1] - q[1])
+    };
+    rim.windows(2).map(|w| piece(w[0], w[1])).sum()
+}
+
+fn round_rim(r: f64) -> Vec<[f64; 2]> {
+    let at = |k: u32| (90.0 * f64::from(k) / 8.0).to_radians();
+    (0..=8).map(|k| [r * (1.0 - at(k).cos()), r * (1.0 - at(k).sin())]).collect()
+}
+
+impl Robot {
+    fn features(&self) -> Vec<&str> {
+        self.app.doc.features().iter().map(|f| f.id.as_str()).collect()
+    }
+
+    /// The number field that has the focus gets a value.
+    fn write(&mut self, text: &str) {
+        self.frame(vec![]);
+        self.frame(vec![Event::Text(text.into())]);
+        self.key(Key::Enter, Modifiers::NONE);
+    }
+}
+
+#[test]
+fn a_box_is_rounded_changed_and_put_back() {
+    let mut r = Robot::new();
+    r.click("round:top");
+    near(r.volume(), 8000.0 - rim_volume(20.0, 20.0, 1.0, &round_rim(2.0)));
+    r.write("3");
+    let done = 8000.0 - rim_volume(20.0, 20.0, 1.0, &round_rim(3.0));
+    near(r.volume(), done);
+
+    // Too large: the step says so, stays editable, and the number can be put right.
+    r.enter("field:r", "10");
+    assert!(r.app.result.solid.is_none());
+    assert!(r.shown.contains("too large"), "the reason is not shown");
+    r.click("Undo");
+    near(r.volume(), done);
+    r.click("Redo");
+    assert!(r.app.result.solid.is_none());
+    r.enter("field:r", "3");
+    near(r.volume(), done);
+
+    // By a click on the other end in the view, from the list, and single sides.
+    r.click("edge:bottom:y-");
+    near(r.volume(), done);
+    let at = |r: &Robot| {
+        serde_json::from_str::<serde_json::Value>(&r.app.doc.to_text()).expect("JSON")["features"][1].clone()
+    };
+    assert_eq!(at(&r)["at"], "bottom");
+    r.click("at:top");
+    assert_eq!(at(&r)["at"], "top");
+    r.click("single sides");
+    r.click("side:x+");
+    r.click("edge:top:y-");
+    assert_eq!(at(&r)["sides"], serde_json::json!(["y+", "x-"]));
+    r.click("side:y+");
+    r.click("side:x-");
+    assert!(matches!(&r.app.dialog, Some(Dialog::Notice { lines, .. }) if lines[0].contains("At least one")));
+    r.click("Close");
+    r.click("single sides");
+    assert_eq!(at(&r).get("sides"), None);
+    near(r.volume(), done);
+
+    // The other end from the box itself, and the taken one is closed.
+    r.click("feature:box1");
+    r.click("round:top");
+    assert_eq!(r.app.doc.features().len(), 2);
+    r.click("bevel:bottom");
+    r.write("1");
+    near(r.volume(), done - rim_volume(20.0, 20.0, 1.0, &[[0.0, 1.0], [1.0, 0.0]]));
+    r.enter("field:d2", "4");
+    near(r.volume(), done - rim_volume(20.0, 20.0, 1.0, &[[0.0, 4.0], [1.0, 0.0]]));
+    assert_eq!(r.features(), ["box1", "round1", "bevel1"]);
+    // Deleting the first leaves the second.
+    r.click("feature:round1");
+    r.click("Delete");
+    near(r.volume(), 8000.0 - rim_volume(20.0, 20.0, 1.0, &[[0.0, 4.0], [1.0, 0.0]]));
+}
+
+#[test]
+fn a_pocket_is_rounded_as_the_user_sees_it() {
+    for (width, height) in [(1280.0, 1000.0), (390.0, 2200.0)] {
+        let mut r = Robot::with_size(width, height);
+        r.new_sketch("XY");
+        r.enter("field:offset", "20");
+        r.tool("Rectangle");
+        r.put(-5.0, -5.0);
+        r.put(5.0, 5.0);
+        r.click("Finish sketch");
+        r.click("Pocket");
+        near(r.volume(), 8000.0 - 500.0);
+        assert!(!r.app.places.contains_key("round:foot") && !r.app.places.contains_key("round:top"));
+        r.click("bevel:mouth");
+        r.write("1");
+        // The bevel cuts more away.
+        let opening = 8000.0 - 500.0 - rim_volume(10.0, 10.0, -1.0, &[[0.0, 1.0], [1.0, 0.0]]);
+        near(r.volume(), opening);
+        r.click("feature:subtract1");
+        r.click("round:bottom");
+        r.write("2");
+        near(r.volume(), opening + rim_volume(10.0, 10.0, 1.0, &round_rim(2.0)));
+        assert_eq!(r.features(), ["box1", "sketch1", "pad1", "bevel1", "round1", "subtract1"]);
+        assert!(!r.app.places.contains_key("feature:pad1"));
+        assert!(r.at("feature:subtract1").y < r.at("feature:bevel1").y);
+
+        // More than the pocket is deep: said at the round, not at the pocket.
+        r.enter("field:r", "4.5");
+        assert_eq!(r.app.result.problems[0].feature.as_deref(), Some("round1"));
+        r.click("feature:subtract1");
+        assert!(r.shown.contains("waits for one before it"));
+        r.click("feature:round1");
+        r.click("Delete");
+        near(r.volume(), opening);
+        // The pocket is selected again, still one step, and goes with its bevel.
+        assert_eq!(r.app.doc.features()[r.app.selected].id, "subtract1");
+        r.click("Delete");
+        assert_eq!(r.features(), ["box1", "sketch1"]);
+        r.click("Undo");
+        near(r.volume(), opening);
+    }
+}
+
+#[test]
+fn the_foot_of_a_boss_is_filled() {
+    let mut r = Robot::with_size(1280.0, 1000.0);
+    r.new_sketch("XY");
+    r.enter("field:offset", "20");
+    r.tool("Rectangle");
+    r.put(-5.0, -5.0);
+    r.put(5.0, 5.0);
+    r.click("Finish sketch");
+    r.click("Pad onto result");
+    near(r.volume(), 9000.0);
+    // The end on the box is no edge.
+    assert!(!r.app.places.contains_key("round:bottom") && !r.app.places.contains_key("round:mouth"));
+    r.click("round:foot");
+    r.write("2");
+    near(r.volume(), 9000.0 + rim_volume(10.0, 10.0, -1.0, &round_rim(2.0)));
+    // Edges that a boolean made are refused in words.
+    r.click("feature:union1");
+    assert!(r.shown.contains("cannot be rounded here"));
+}
+
+#[test]
+fn an_opening_off_the_face_is_refused_in_words() {
+    let mut r = Robot::with_size(1280.0, 1000.0);
+    r.new_sketch("XY");
+    r.enter("field:offset", "10");
+    r.tool("Rectangle");
+    r.put(-5.0, -5.0);
+    r.put(5.0, 5.0);
+    r.click("Finish sketch");
+    r.click("Pocket");
+    near(r.volume(), 8000.0 - 1000.0);
+    assert!(r.shown.contains("The opening cannot be rounded here"));
+    assert!(r.app.places.contains_key("round:bottom") && !r.app.places.contains_key("round:mouth"));
+}
+
+#[test]
+fn loops_are_chosen_one_by_one() {
+    let mut r = Robot::with_size(1280.0, 1000.0);
+    r.plate("XY");
+    r.click("Finish sketch");
+    r.click("Pad");
+    let plain = r.volume();
+    r.click("bevel:top");
+    r.write("1");
+    let outer = rim_volume(60.0, 40.0, 1.0, &[[0.0, 1.0], [1.0, 0.0]]);
+    let both = plain - r.volume();
+    assert!(both > outer);
+    r.click("loop:1");
+    near(plain - r.volume(), outer);
+    // The hole has none, so it can have its own.
+    r.click("feature:pad1");
+    r.click("bevel:top");
+    r.write("1");
+    near(plain - r.volume(), both);
+    r.click("feature:pad1");
+    assert!(r.shown.contains("done already"));
+    // Clicking an edge in the view adds or takes its loop.
+    r.click("feature:bevel1");
+    r.click("edge:top:c1");
+    assert!(r.app.result.problems[0].message.contains("already"), "{:?}", r.app.result.problems);
+    r.click("edge:top:c1");
+    near(plain - r.volume(), both);
+    // A line that is gone from the sketch is a fault of the bevel that names it, and can be put right.
+    let lost = r.app.doc.with_field(3, "loops", serde_json::json!(["gone"]));
+    r.app.apply(lost);
+    r.frame(vec![]);
+    r.frame(vec![]);
+    assert!(r.app.result.problems.iter().any(|p| p.message.contains("no longer an edge")));
+}
+
+#[test]
+fn a_corner_of_a_sketch_is_rounded_and_bevelled() {
+    let mut r = Robot::with_size(1280.0, 1000.0);
+    r.new_sketch("XY");
+    r.tool("Rectangle");
+    r.put(0.0, 0.0);
+    r.put(30.0, 20.0);
+    r.tool("Select");
+    r.click("entity:l1");
+    r.click("entity:l2");
+    r.click("corner:round");
+    r.write("6");
+    assert_eq!(r.field_problem(), "");
+    assert_eq!(r.editor().analysis.dof, 2);
+    assert!(r.editor().open.is_none());
+    // Larger than its lines: refused, and nothing moves.
+    let before = r.app.doc.clone();
+    let radius = r.sketch().constraints.last().expect("a radius").id.clone();
+    r.enter(&format!("field:{radius}.value"), "50");
+    let problem = r.field_problem();
+    assert!(problem.contains("too large") || problem.contains("cannot all be true"), "{problem}");
+    assert_eq!(r.app.doc, before);
+    r.key(Key::Escape, Modifiers::NONE);
+    r.key(Key::Escape, Modifiers::NONE);
+
+    // By the corner point, a bevel.
+    r.key(Key::Escape, Modifiers::NONE);
+    r.click("entity:p2");
+    r.click("corner:bevel");
+    r.write("3");
+    r.click("Finish sketch");
+    r.click("Pad");
+    let step = 90.0_f64.to_radians() / 8.0;
+    let corner = 36.0 - 8.0 * 0.5 * 36.0 * step.sin();
+    // The bevel is 3 along one line; the other length is what it started with.
+    let sketch = r.app.doc.sketch(1).expect("a sketch");
+    let other = sketch.constraints.last().expect("a size").value.expect("a value");
+    // The solver may move what is free, which the size of the rectangle is.
+    let far = sketch.at(sketch.find("p2").expect("the corner"));
+    near(r.volume(), (far[0] * far[1] - corner - 1.5 * other) * 10.0);
+    // The round corner is one outline with the rest, so the top rounds as a whole.
+    r.click("round:top");
+    r.write("1");
+    assert!(r.app.result.problems.is_empty());
+
+    // Not a corner: said in words.
+    r.click("feature:sketch1");
+    r.click("Edit sketch");
+    r.click("entity:l1");
+    r.click("entity:l3");
+    r.click("corner:round");
+    assert!(r.editor().message.as_ref().is_some_and(|m| m.text.contains("no corner of two lines")));
+}
+
+#[test]
+fn rims_hide_names_and_fit_fingers() {
+    let text = r#"{ "format": "pocketcad", "version": 2, "requires": ["sketch", "rims"], "name": "Secret0", "root": "SecretC", "features": [
+        { "id": "Secret7", "type": "sketch", "plane": "XY", "entities": [
+          { "id": "Secret1", "type": "point", "x": 0, "y": 0 }, { "id": "Secret2", "type": "point", "x": 40, "y": 0 },
+          { "id": "Secret3", "type": "point", "x": 40, "y": 30 },
+          { "id": "Secret4", "type": "line", "a": "Secret1", "b": "Secret2" },
+          { "id": "Secret5", "type": "line", "a": "Secret2", "b": "Secret3" },
+          { "id": "Secret6", "type": "line", "a": "Secret3", "b": "Secret1" }], "constraints": [] },
+        { "id": "Secret8", "type": "pad", "sketch": "Secret7", "h": 5 },
+        { "id": "SecretC", "type": "round", "input": "Secret8", "at": "top", "r": 20, "segments": 4, "sides": ["Secret4"] }] }"#;
+    for (width, height) in [(1280.0, 800.0), (390.0, 2200.0), (390.0, 844.0), (360.0, 740.0)] {
+        let mut r = Robot::with_size(width, height);
+        r.open(text);
+        let problems = &r.app.result.problems;
+        assert!(problems.len() == 1 && problems[0].message.contains("too large"), "{problems:?}");
+        // On a phone the list goes on below.
+        assert!(r.shown.contains(if width > 700.0 || height > 1000.0 { "Secret4" } else { "Secret" }));
+        r.app.names_hidden = true;
+        r.frame(vec![]);
+        assert!(!r.shown.contains("Secret"), "a name is in the picture");
+        assert!(!r.app.feedback_state().contains("Secret"), "{}", r.app.feedback_state());
+        r.app.names_hidden = false;
+        r.frame(vec![]);
+        for step in ["SecretC", "Secret8"] {
+            if width < 700.0 {
+                r.click(&format!("feature:{step}"));
+                let view = r.rect("viewport");
+                for (name, rect) in &r.app.places {
+                    if [
+                        "round:", "bevel:", "at:", "loop:", "side:", "single", "feature:", "field:r",
+                        "field:s",
+                    ]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+                    {
+                        assert!(rect.width() >= 40.0 && rect.height() >= 40.0, "{name}: {}", rect.size());
+                        assert!(
+                            !rect.intersects(view) || rect.min.y > view.max.y - 1.0,
+                            "{name} is over the drawing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn dragging_scrolls_the_small_panel_even_on_its_bar() {
+    for x in [240.0, 376.0] {
+        let mut r = Robot::with_size(390.0, 844.0);
+        let before = r.at("bevel:top").y;
+        let at = |d: f32| Pos2::new(x, 740.0 - d);
+        r.frame(vec![Event::PointerMoved(at(0.0))]);
+        r.press(at(0.0), true);
+        for step in 1..=16 {
+            r.frame(vec![Event::PointerMoved(at(100.0_f32.min(12.5 * step as f32)))]);
+        }
+        r.press(at(100.0), false);
+        r.frame(vec![]);
+        let moved = before - r.at("bevel:top").y;
+        assert!((moved - 100.0).abs() < 15.0, "from {x}: {moved}");
+    }
+}

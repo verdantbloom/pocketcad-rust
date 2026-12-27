@@ -2,7 +2,7 @@
 //
 //   node tests/browser/run.mjs [chrome] [firefox] [touch]      default: chrome and firefox; touch is a part of chrome
 //
-// POCKETCAD_FIXTURES  the shared fixtures/cad folder, default ../fixtures/cad; cad-v2 and cad-v2-solve are beside it
+// POCKETCAD_FIXTURES  the shared fixtures/cad folder, default ../fixtures/cad; the cad-v2 folders are beside it
 // CHROME, GECKODRIVER commands to use, default google-chrome and geckodriver
 // SHOTS               a folder for screenshots, default none
 // TIMES               when set, prints the time of every fixture
@@ -16,6 +16,7 @@ import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { testFeedback } from './feedback.mjs';
+import { testEdges } from './edges.mjs';
 import { testSketch } from './sketch.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -52,7 +53,19 @@ const SOLVE = join(FIXTURES, '../cad-v2-solve');
 const solving = readdirSync(SOLVE)
   .sort()
   .map((file) => ({ name: file.slice(0, -5), solve: readFileSync(join(SOLVE, file), 'utf8') }));
-const folders = Object.entries({ cad: fixtures, 'cad-v2': sketches, 'cad-v2-solve': solving });
+const rims = read(join(FIXTURES, '../cad-v2-rims'));
+const CORNERS = join(FIXTURES, '../cad-v2-corners');
+const corners = readdirSync(CORNERS, { recursive: true, encoding: 'utf8' })
+  .filter((file) => file.endsWith('.json'))
+  .sort()
+  .map((file) => ({ name: file.slice(0, -5), corner: readFileSync(join(CORNERS, file), 'utf8') }));
+const folders = Object.entries({
+  cad: fixtures,
+  'cad-v2': sketches,
+  'cad-v2-solve': solving,
+  'cad-v2-rims': rims,
+  'cad-v2-corners': corners,
+});
 const fixture = (name) => fixtures.find((f) => f.name === name);
 
 /** The policy of the live site. */
@@ -145,7 +158,11 @@ function near(got, want, what, relative = 1e-6) {
 const SELFTEST = `(list) => list.map((f) => {
   const start = performance.now();
   const app = window.wasmBindings;
-  const line = f.solve ? app.check_solve_fixture(f.solve) : app.check_fixture(f.pcad, f.expected);
+  const line = f.solve
+    ? app.check_solve_fixture(f.solve)
+    : f.corner
+      ? app.check_corner_fixture(f.corner)
+      : app.check_fixture(f.pcad, f.expected);
   return { name: f.name, line, ms: performance.now() - start };
 })`;
 
@@ -402,12 +419,12 @@ async function testFeedbackInChrome(c, url, folder) {
   c.noComplaints();
 }
 
-/** Sketching, in a window as wide as given. */
-async function testSketchInChrome(c, url, width, height) {
+/** One of the tests that draw, in a window as wide as given. */
+async function testInChrome(test, c, url, width, height) {
   await c.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   await c.goto(`${url}?test`);
   await c.when('a new document', (s) => s.volume === 8000 && s.places.viewport[2] <= width);
-  await testSketch(`Chrome-${width}`, {
+  await test(`Chrome-${width}`, {
     run: (expression) => c.run(expression),
     state: () => c.state(),
     when: (what, test) => c.when(what, test),
@@ -591,7 +608,7 @@ async function testPhoneLayout(c, url, width, height) {
 /** Fingers on a phone: taps for the buttons, one finger draws and drags, two move and zoom the view. */
 async function testTouchInChrome(c, url) {
   for (const size of [[360, 740], [390, 844], [844, 390]]) await testPhoneLayout(c, url, ...size);
-  const { touch, tap, swipe } = await startPhone(c, url, 390, 844);
+  const { touch, tap, slide, swipe } = await startPhone(c, url, 390, 844);
   const entity = (s, id) => JSON.parse(s.document).features.at(-1).entities.find((e) => e.id === id);
   await tap('New sketch');
   await tap('sketch:XZ');
@@ -621,9 +638,35 @@ async function testTouchInChrome(c, url) {
   await tap('Pad');
   await c.when('the pad', (s) => s.volume > 0 && s.volume !== 8000 && s.problems.length === 0);
   await c.shot('sketch-pad-phone');
+  // Round its top: the panel scrolls under a finger, and an edge is tapped in the view.
+  const scrollTo = async (name) => {
+    for (let k = 0; k < 20; k++) {
+      const s = await c.state();
+      const [, top, , high] = s.places[name] ?? [0, Infinity, 0, 0];
+      const [vx, vy, vw, vh] = s.places.viewport;
+      // The status line is at the bottom.
+      if (top >= vy + vh && top + high < 795) return;
+      await slide([vx + vw - 20, vy + vh + 220], [vx + vw - 20, vy + vh + 120]);
+    }
+    throw new Error(`${name} does not scroll into reach`);
+  };
+  const { volume: plain } = await c.state();
+  await scrollTo('round:top');
+  await tap('round:top');
+  const rounded = await c.when('the round', (s) => s.selected === 'round1' && s.volume > 0 && s.volume < plain);
+  await c.shot('edges-phone-round');
+  const rim = (s) => JSON.parse(s.document).features.find((f) => f.id === 'round1');
+  await scrollTo('at:bottom');
+  await c.shot('edges-phone-list');
+  await tap('at:bottom');
+  await c.when('the other end', (s) => rim(s).at === 'bottom' && Math.abs(s.volume - rounded.volume) < 1e-6);
+  await tap('edge:bottom:c1');
+  const outer = await c.when('the hole left out', (s) => rim(s).loops?.length === 1 && s.volume > rounded.volume);
+  assert.equal(outer.problems.length, 0);
+  await c.shot('edges-phone-tapped');
   c.noComplaints();
   await stopPhone(c);
-  console.log('Chrome: sketched, dragged, pinched and padded with fingers in a window of 390 by 844');
+  console.log('Chrome: sketched, dragged, pinched, padded and rounded with fingers in a window of 390 by 844');
 }
 
 async function testChrome(url, folder) {
@@ -667,7 +710,7 @@ async function testChrome(url, folder) {
     console.log(`Chrome: ${fixtures.length} fixtures opened through the file picker`);
     c.noComplaints();
 
-    for (const f of sketches) {
+    for (const f of [...sketches, ...rims]) {
       const expected = JSON.parse(f.expected);
       await c.open(f.path);
       if (expected.volume) {
@@ -683,7 +726,7 @@ async function testChrome(url, folder) {
         }
       }
     }
-    console.log(`Chrome: ${sketches.length} sketch fixtures opened through the file picker`);
+    console.log(`Chrome: ${sketches.length} sketch and ${rims.length} rim fixtures opened through the file picker`);
     c.noComplaints();
 
     // A number changes, the volume follows, and the saved file is version 1 and opens again.
@@ -763,8 +806,10 @@ async function testChrome(url, folder) {
     await c.click('Fit');
     await c.when('the part to fit again', (s) => Math.abs(s.camera.height - start.height) < 1e-6);
 
-    await testSketchInChrome(c, url, 1280, 1000);
-    await testSketchInChrome(c, url, 390, 1500);
+    await testInChrome(testSketch, c, url, 1280, 1000);
+    await testInChrome(testSketch, c, url, 390, 1500);
+    await testInChrome(testEdges, c, url, 1280, 1000);
+    await testInChrome(testEdges, c, url, 390, 2000);
     await testTouchInChrome(c, url);
     await c.goto(`${url}?test`);
     await c.when('a new document', (s) => s.volume === 8000);
@@ -909,7 +954,7 @@ async function testFirefox(url) {
     await call('POST', `${session}/window/rect`, { width: 1280, height: 1100 });
     await call('POST', `${session}/url`, { url: `${url}?test` });
     await until('a new document', state);
-    await testSketch('Firefox', {
+    const drawing = {
       run: (expression) => run(`return (0, eval)(arguments[0])`, expression),
       state,
       when: async (what, test) => {
@@ -933,7 +978,11 @@ async function testFirefox(url) {
         await act('key', 'keyboard', typed);
       },
       screenshot: () => call('GET', `${session}/screenshot`),
-    });
+    };
+    await testSketch('Firefox', drawing);
+    await call('POST', `${session}/url`, { url: `${url}?test` });
+    await until('a new document', state);
+    await testEdges('Firefox', drawing);
 
     // The feedback form, after dropping in a document whose name must not get out.
     const drop = (text) => {

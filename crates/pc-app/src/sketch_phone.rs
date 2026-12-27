@@ -138,7 +138,8 @@ impl<P: Platform> App<P> {
         let count = editor.selection.len();
         if count > 0 {
             self.delete_button(ui);
-            if self.constraint_choice(ui, false) == 0 {
+            let corner = self.corner_buttons(ui, false);
+            if self.constraint_choice(ui, false) == 0 && !corner {
                 ui.weak(strings::selected(count));
             }
             return;

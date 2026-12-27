@@ -102,6 +102,13 @@ impl Viewport {
         [mx + f64::from(d.x) / scale, my - f64::from(d.y) / scale]
     }
 
+    /// Where a point in space is on the screen; None when it is behind the eye.
+    pub fn project(&self, p: Vec3) -> Option<Pos2> {
+        let half = self.rect.height() / 2.0;
+        let [x, y] = self.camera.project(p)?;
+        Some(self.rect.center() + egui::vec2(x as f32 * half, -y as f32 * half))
+    }
+
     /// Moves the picture along with the pointer.
     pub fn pan(&mut self, d: egui::Vec2) {
         let height = f64::from(self.rect.height());

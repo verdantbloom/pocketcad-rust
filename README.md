@@ -4,9 +4,9 @@ Parametric CAD (FreeCAD-style): Rust compiled to WASM, in the browser. Part of [
 
 Status: M0 and most of M2. It opens, edits and saves `.pcad` files of version 1 (boxes, cylinders, spheres,
 extruded polygons, moves and turns, unions, subtractions and intersections) and of version 2 with sketches: lines,
-arcs, circles and points on the XY, XZ or YZ plane, held by 17 kinds of constraints, and pads and pockets made from
-them. It shows the solid and its volume, undoes and redoes every change, and exports binary STL. Not there yet:
-picking on the solid, revolve, sketches on faces, trimming, expressions and STEP; [SPEC.md](SPEC.md) says what comes
+arcs, circles and points on the XY, XZ or YZ plane, held by 17 kinds of constraints, pads and pockets made from
+them, and rounded or bevelled edges. It shows the solid and its volume, undoes and redoes every change, and exports binary STL. Not there yet:
+picking faces of the solid, rounding edges that a boolean made, revolve, sketches on faces, trimming, expressions and STEP; [SPEC.md](SPEC.md) says what comes
 next.
 
 ## Sketching
@@ -17,6 +17,18 @@ them and drag them to see what can still move; then add constraints on the left 
 move, green cannot. A change that contradicts a constraint is not made, and the message names those involved.
 *Finish sketch*, then *Pad* for a solid, or *Pocket* to cut into the result. A pocket is stored as a pad and a
 subtraction, and shown and deleted as one step. *Edit sketch* goes back at any time, and the solid follows.
+
+## Rounded and bevelled edges
+
+In a sketch, select two lines that meet, or the point where they meet, then *Round corner* or *Bevel corner*. The size
+is an ordinary constraint that can be changed later.
+
+On a solid, select the box, cylinder, extrusion, pad or pocket with the outline. Its panel lists where edges can be
+cut: top, bottom, the opening or floor of a pocket, the foot of a joined pad. The new step takes whole outlines; its
+panel, or a click on an edge in the view, changes the place, the outlines or, with *Choose single sides*, the sides.
+A size that does not fit is said at that step, which stays editable. These edges cannot be cut, and the panel says so:
+those where solids were joined or cut otherwise, those of a sphere or of a moved step, and the opening of a pocket
+whose sketch does not lie on the face it opens in. In the file the step stands on the pad, before the subtraction.
 
 In a small window, such as on a phone, the drawing gets most of the screen. The tools are in a row that scrolls
 sideways, the constraints that fit the selected parts appear in the row under the drawing, and *Details* unfolds the
@@ -49,8 +61,9 @@ machine out of it. The first build downloads wasm-bindgen and wasm-opt.
 
 ## Test
 
-The tests read the shared fixtures from `../fixtures/cad`, `cad-v2` and `cad-v2-solve`, where they are in a checkout
-of the pocketcad repository. Set `POCKETCAD_FIXTURES` to another `cad` folder; the other two are looked for beside it.
+The tests read the shared fixtures from `../fixtures/cad`, `cad-v2`, `cad-v2-solve`, `cad-v2-rims` and
+`cad-v2-corners`, where they are in a checkout
+of the pocketcad repository. Set `POCKETCAD_FIXTURES` to another `cad` folder; the others are looked for beside it.
 
 ```sh
 cargo test --workspace                          # everything but the browser, interface included
@@ -65,7 +78,7 @@ node tests/browser/run.mjs                      # dist/ in headless Chrome and F
 The browser test needs Node 22 or newer, Chrome, Firefox and geckodriver, and no packages. It serves `dist/`
 under the content security policy of the live site, runs every fixture in WebAssembly, opens each document through
 the file picker, edits numbers, draws and constrains a plate with a hole, pads and pockets it with the mouse and with
-touches, checks the sketch layout at 360 by 740, 390 by 844 and 844 by 390, reads back the saved files and STLs, and fails on any message in Chrome's console.
+touches, rounds a sketch corner, the top of a pad and a pocket, compares the volumes with formulas, checks the sketch layout at 360 by 740, 390 by 844 and 844 by 390, reads back the saved files and STLs, and fails on any message in Chrome's console.
 
 After a change of dependencies, `node tools/licences.mjs` updates the notices and fails when a package is not
 under a permissive licence.
@@ -91,7 +104,7 @@ The form is in `feedback/`, an unchanged copy of the feedback-intake client; `fe
 | `pc-sketch` | Sketches: constraints, the solver, degrees of freedom, closed outlines. No outside packages |
 | `pc-doc` | The document: reading, checking, editing, saving. Unknown fields are kept |
 | `pc-kernel` | Booleans, through [manifold-rust](https://crates.io/crates/manifold-rust). The only crate that knows it |
-| `pc-eval` | From document to solid, with a cache per step |
+| `pc-eval` | From document to solid, with a cache per step; rounded and bevelled outlines |
 | `pc-io` | STL |
 | `pc-app` | The interface, on egui. Only its `web` module knows about the browser |
 
