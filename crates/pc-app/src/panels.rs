@@ -73,12 +73,20 @@ impl<P: Platform> App<P> {
             ui.checkbox(&mut self.viewport.camera.perspective, strings::PERSPECTIVE);
             ui.separator();
             ui.label(strings::NAME);
-            self.field(ui, &Target::Name, 160.0);
+            if self.names_hidden {
+                ui.allocate_space(egui::vec2(160.0, ui.spacing().interact_size.y));
+            } else {
+                self.field(ui, &Target::Name, 160.0);
+            }
             if self.unsaved {
                 ui.label("*").on_hover_text(strings::UNSAVED);
             }
             if self.button(ui, strings::HELP) {
                 self.dialog = Some(Dialog::Help);
+            }
+            if self.button(ui, strings::FEEDBACK) && !self.platform.open_feedback() {
+                let (title, lines) = (strings::NO_FEEDBACK.into(), vec![strings::RELOAD.into()]);
+                self.dialog = Some(Dialog::Notice { title, lines });
             }
         });
         ui.add_space(4.0);

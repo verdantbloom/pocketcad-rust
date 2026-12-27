@@ -41,6 +41,8 @@ pub struct App<P> {
     pub(crate) drafts: Drafts,
     pub(crate) viewport: Viewport,
     pub(crate) dialog: Option<Dialog>,
+    /// Leaves the document name out, for the picture in a feedback report.
+    pub names_hidden: bool,
     /// Where things were drawn in the last frame, for tests.
     pub(crate) places: BTreeMap<String, Rect>,
 }
@@ -60,6 +62,7 @@ impl<P: Platform> App<P> {
             drafts: Drafts::new(),
             viewport: Viewport::default(),
             dialog: None,
+            names_hidden: false,
             places: BTreeMap::new(),
         };
         app.open(Document::default());
@@ -256,6 +259,19 @@ impl<P: Platform> App<P> {
         }
     }
 
+    /// What a feedback report says about the app, as JSON. Reports are public: no names, and nothing out of the
+    /// document but counts.
+    pub fn feedback_state(&self) -> String {
+        let solid = self.result.solid.as_ref();
+        json!({
+            "renderer": "egui, WebGL2",
+            "features": self.doc.features().len(),
+            "triangles": solid.map_or(0, |s| s.mesh.triangles.len()),
+            "errors": messages(self.result.problems.clone()).iter().map(|m| without_quotes(m)).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
     /// The state as JSON, for tests that drive the app from outside.
     pub fn snapshot(&self) -> String {
         let camera = &self.viewport.camera;
@@ -290,4 +306,14 @@ impl<P: Platform> App<P> {
 
 fn messages(problems: Vec<Diagnostic>) -> Vec<String> {
     problems.into_iter().map(|p| p.message).collect()
+}
+
+/// Messages quote names and pieces of the file, long ones cut short with dots. Leaves out everything from the first
+/// quote to the last, since a name may have quotes in it.
+pub(crate) fn without_quotes(message: &str) -> String {
+    let end = ["\"", "...", "…"].iter().filter_map(|&mark| Some(message.rfind(mark)? + mark.len())).max();
+    match (message.find('"'), end) {
+        (Some(start), Some(end)) if start < end => format!("{}\"…\"{}", &message[..start], &message[end..]),
+        _ => message.into(),
+    }
 }

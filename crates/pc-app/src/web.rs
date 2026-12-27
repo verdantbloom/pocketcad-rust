@@ -1,6 +1,6 @@
 //! The browser side: start, files, downloads, and the hooks for the browser tests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pc_eval::{Evaluator, conformance};
@@ -15,7 +15,19 @@ use crate::{App, Inbox, IncomingFile, Platform};
 thread_local! {
     /// The document as text, and whether it has unsaved changes. Outside the app, to survive a crash.
     static COPY: RefCell<(String, bool)> = const { RefCell::new((String::new(), false)) };
+    /// What a feedback report says about the app, after the last frame.
+    static FEEDBACK_STATE: RefCell<String> = const { RefCell::new(String::new()) };
+    static NAMES_HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static DREW_WITHOUT_NAMES: Cell<bool> = const { Cell::new(false) };
+    static CONTEXT: RefCell<Option<egui::Context>> = const { RefCell::new(None) };
     static SNAPSHOT: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// From feedback/feedback.js. Fails when that did not load.
+    #[wasm_bindgen(catch, js_namespace = FeedbackIntake, js_name = open)]
+    fn open_feedback_form() -> Result<JsValue, JsValue>;
 }
 
 fn document() -> Document {
@@ -111,6 +123,10 @@ impl Platform for Rc<Browser> {
         }
     }
 
+    fn open_feedback(&self) -> bool {
+        open_feedback_form().is_ok()
+    }
+
     fn keep_copy(&self, text: &str, unsaved: bool) {
         COPY.with_borrow_mut(|copy| *copy = (text.into(), unsaved));
     }
@@ -128,7 +144,12 @@ impl eframe::App for Shell {
             let name = file.path().to_string_lossy().into_owned();
             self.browser.deliver(name, async move { file.bytes_async().await });
         }
+        self.app.names_hidden = NAMES_HIDDEN.get();
         self.app.ui(ui);
+        if self.app.names_hidden {
+            DREW_WITHOUT_NAMES.set(true);
+        }
+        FEEDBACK_STATE.set(self.app.feedback_state());
         if self.test {
             SNAPSHOT.set(self.app.snapshot());
         }
@@ -175,6 +196,7 @@ pub fn start() {
             ..Default::default()
         };
         let create = |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, _> {
+            CONTEXT.set(Some(cc.egui_ctx.clone()));
             let inbox = Inbox::default();
             let browser = Rc::new(Browser { ctx: cc.egui_ctx.clone(), inbox: inbox.clone() });
             let app = App::new(&cc.egui_ctx, browser.clone(), inbox);
@@ -187,6 +209,33 @@ pub fn start() {
             ));
         }
     });
+}
+
+#[wasm_bindgen]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").into()
+}
+
+/// What a feedback report says about the app, as JSON.
+#[wasm_bindgen]
+pub fn feedback_state() -> String {
+    FEEDBACK_STATE.with_borrow(Clone::clone)
+}
+
+/// Leaves the document name out of the window, or shows it again, from the next frame on.
+#[wasm_bindgen]
+pub fn hide_names(on: bool) {
+    NAMES_HIDDEN.set(on);
+    DREW_WITHOUT_NAMES.set(false);
+    if let Some(ctx) = CONTEXT.with_borrow(Clone::clone) {
+        ctx.request_repaint();
+    }
+}
+
+/// Whether a frame without the document name was drawn since the last call.
+#[wasm_bindgen]
+pub fn drew_without_names() -> bool {
+    DREW_WITHOUT_NAMES.take()
 }
 
 /// State of the app after the last frame, when the page was opened with `?test`.
