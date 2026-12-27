@@ -28,7 +28,8 @@ trunk build --release
 ```
 
 The result is in `dist/`. It is static, talks to no server and works from any folder of any web server. The
-browser needs WebGL2. The first build downloads wasm-bindgen and wasm-opt.
+browser needs WebGL2. To publish a build, use `tools/release.sh`, which also keeps the folder names of your
+machine out of it. The first build downloads wasm-bindgen and wasm-opt.
 
 ## Test
 

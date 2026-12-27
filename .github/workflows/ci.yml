@@ -42,4 +42,4 @@ jobs:
           curl --fail --silent --show-error --location --output "$RUNNER_TEMP/trunk.tar.gz" "$TRUNK"
           echo "$TRUNK_SHA256  $RUNNER_TEMP/trunk.tar.gz" | sha256sum --check
           tar --extract --gzip --file "$RUNNER_TEMP/trunk.tar.gz" --directory "$RUNNER_TEMP" trunk
-      - run: '"$RUNNER_TEMP/trunk" build --release --locked'
+      - run: PATH="$RUNNER_TEMP:$PATH" tools/release.sh
