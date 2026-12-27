@@ -5,7 +5,9 @@
 # pocketcad / cad-rust: specification
 
 Track: FreeCAD-style parametric CAD, written in Rust, compiled to WebAssembly, running in the browser.
-Status: specification only, 26 December 2026. No code exists yet.
+Status, 27 December 2026: M0 is built, and of M2 everything but revolve, cone and torus, on version 2 of the shared
+format with the `sketch` capability. Undo and redo of M1 are built too. The rest is a plan. Where this text says
+"SHARED", the shared format has since decided; section 3 of ../SPEC.md is what the code follows.
 Companion files: `RESEARCH.md` (evidence, with what is and is not verified) and `SHARED.md` (requests
 to the shared document format). The seed is `../SPEC.md` ("v1"); this app must always open v1 documents.
 
@@ -163,7 +165,7 @@ solid and matching volume; added compressed wasm size is recorded and accepted b
 | GPU API | WebGL2 through eframe's `glow` backend (glow 0.17.x), custom shaders in an egui paint callback | wgpu: WebGPU is absent in Firefox on Linux and Android and limited in Chrome on Linux, so WebGL2 must work anyway; one path is cheaper to test than two. Revisit when WebGPU is baseline. three-d: a second abstraction with frequent breaking changes |
 | Maths | `glam` 0.34 (`DVec3`/`DMat4` in the core, `f32` types at the GPU boundary) | cgmath (last release 2021), nalgebra (heavier; arrives transitively only if `bvh` is adopted) |
 | Kernel | manifold-rust 0.19.10 behind `Kernel` | §4.4 |
-| Sketch solver | ezpz 0.2.29 behind `Solver`, subject to the M2 gate; fallback in-house | slvs (GPL-3.0), planegcs (LGPL-2.1, separate emscripten module) |
+| Sketch solver | our own, in `pc-sketch` (§5.5) | ezpz 0.2.29 (§5.5); slvs (GPL-3.0), planegcs (LGPL-2.1, separate emscripten module) |
 | Serialisation | serde, serde_json | |
 | File access | `<input type=file>` and Blob download through `web-sys` directly in M0; evaluate `rfd` 0.18.0 in M1 | File System Access API as the only path (Chrome only) |
 | Persistence | localStorage for autosave (M1), moving to IndexedDB if documents exceed quota | |
@@ -183,7 +185,7 @@ cad-rust/
     pc-kernel/   trait Kernel; ManifoldKernel                                         (no wasm deps)
     pc-eval/     evaluator, per-feature results, cache, error propagation            (no wasm deps)
     pc-io/       STL write (M0); STL read, 3MF (M1); SVG, DXF (M3)                   (no wasm deps)
-    pc-sketch/   sketch model, profile extraction, trait Solver, backends (M2)       (no wasm deps)
+    pc-sketch/   sketch model, solver, profile extraction                            (no wasm deps)
     pc-app/      eframe application: UI, viewport renderer, browser glue, selftest
   fixtures/
     v1/<name>.json, v1/<name>.expected.json     analytic expectations (§9.2)
@@ -251,36 +253,24 @@ Evaluation  { per_feature: Map<FeatureId, Result<Arc<Shape>, FeatureError>>, roo
 - Browser glue (file input, download, localStorage, URL flags, selftest output) is confined to one
   module of `pc-app` behind a `Platform` trait with a native implementation for the desktop build.
 
-### 5.5 Sketcher and solver (M2)
+### 5.5 Sketcher and solver (M2, built)
 
-- Model per SHARED B5: points hold coordinates; lines, arcs and circles refer to points. The stored
-  coordinates are the solved ones; evaluation never calls the solver.
-- `trait Solver { fn solve(&Sketch, drag: Option<Drag>) -> SolveReport }`, where `SolveReport` has new
-  coordinates, status (solved / not converged), degrees of freedom, and lists of redundant and
-  conflicting constraint ids.
-- **Gate at the start of M2** (two days, time-boxed): adopt ezpz if all hold — it builds for wasm32
-  inside our app; every constraint type in SHARED B5 maps to an ezpz constraint or a small combination
-  (parallel, perpendicular, point-on-circle, equal radius and arc tangency were not confirmed in the
-  part of the source that was read); it reports degrees of freedom; a 100-constraint sketch solves
-  within the M2 target (§8) in the browser. If conflict identification is the only gap, keep ezpz and
-  add our own rank analysis. Otherwise write the in-house solver.
-- In-house fallback design: unknowns are point coordinates and radii; one or two smooth residuals per
-  constraint (below); Levenberg–Marquardt with analytic Jacobian, dense; degrees of freedom =
-  unknowns − rank(J) by column-pivoted QR; a constraint is redundant if removing its rows leaves the
-  rank unchanged and its residual is zero, conflicting if its residual is not zero at the least-squares
-  solution; dragging adds a weak pull of the dragged point toward the cursor and warm-starts from the
-  previous frame; disconnected groups are solved separately.
-- Residuals (also the shared validation rule): coincident `p−q`; horizontal `Δy`; vertical `Δx`;
-  parallel `d1×d2 / (|d1||d2|)`; perpendicular `d1·d2 / (|d1||d2|)`; point_on line
-  `(p−a)×(b−a)/|b−a|`; point_on circle `|p−c|−r`; midpoint `p−(a+b)/2`; equal length `|a|−|b|`; equal
-  radius `r1−r2`; tangent line/circle `|(c−a)×(b−a)|/|b−a| − r`; tangent circle/circle
-  `|c1−c2| − (r1±r2)` with the sign fixed from the initial geometry; symmetric: midpoint on the axis and
-  connecting vector perpendicular to it; fix `p−p0`; distance `|p−q|−d`; distance_x, distance_y the
-  signed component minus d; radius `r−R`; diameter `2r−D`; angle
-  `atan2(d1×d2, d1·d2) − θ` wrapped to (−180°, 180°].
-- Profile extraction: build loops from non-construction lines and arcs sharing end points; reject open
-  or crossing chains with the offending entity ids; classify nesting by even-odd; tessellate arcs by
-  SHARED B3.
+- Points hold coordinates; lines, arcs and circles refer to points. The stored coordinates are the solved ones:
+  evaluation never calls the solver. Residuals, sides, degrees of freedom, redundant and conflicting constraints are
+  as section 3 of ../SPEC.md defines them, and are not repeated here.
+- **Decision: our own solver**, with no outside package. The format defines redundancy, conflicts, the side a tangent
+  or distance keeps and "a solved sketch comes back unchanged" exactly, and those definitions need the residuals and
+  the rank analysis to be ours. ezpz was not built or measured; the gate planned here before was not run.
+- Method: unknowns are point coordinates and radii; analytic derivatives; Levenberg–Marquardt with a damped Cholesky
+  step, for each connected group on its own. Degrees of freedom are the unknowns less the rank of the derivatives. A
+  constraint is redundant when all its equations can be left out without lowering the rank. When no solution is found
+  the constraints that remain unmet are reported as conflicting, and the document stays as it was.
+- Dragging pulls the points held toward the pointer, then solves without the pull, starting from the frame before.
+- Noise is taken out of solved numbers: what moved by less than 1e-12 stays, the rest gets 12 decimals at most.
+- A sketch with a constraint of an unknown type is kept, padded and shown, but cannot be changed until that
+  constraint is deleted: the app cannot know what it would break.
+- Measured on 27 December 2026 on the development machine, native release build, other work running: 6 to 7 ms for
+  one step of a drag with 100 constraints in one group. Not measured in a browser.
 
 ---
 
@@ -343,7 +333,7 @@ feature N) arrives in M3.
 Entering a sketch turns the camera normal to its plane, dims the solid, and swaps the toolbar for
 sketch tools: point, line (chained), rectangle, circle, arc (centre–start–end), construction toggle,
 and constraints. Drawing snaps to existing points, to horizontal and vertical, and adds those
-constraints automatically (can be switched off). Dragging any point re-solves live. A dimension is
+constraints automatically. Dragging any point re-solves live. A dimension is
 edited by tapping its label. The status line shows degrees of freedom; fully constrained geometry
 changes colour; conflicting constraints are listed by name and highlighted. Leaving sketch mode with an
 open profile is allowed but shows a warning on the features that use it.
@@ -562,9 +552,6 @@ Direct dependencies (versions and licences as read from crates.io on 2026-12-26)
 | zip | 9.10.1 | MIT | M1 | 3MF container |
 | bvh (if needed) | 0.13.0 | MIT | M1 | picking acceleration |
 | rfd (if adopted) | 0.18.0 | MIT | M1 | file dialogs |
-| ezpz (if it passes the gate) | 0.2.29 | MIT | M2 | sketch solver |
-| faer (via ezpz) | 0.24.4 | MIT | M2 | linear algebra |
-| nalgebra (in-house solver fallback, or via bvh) | 0.35.0 | Apache-2.0 | M2 | linear algebra |
 | usvg | 0.51.0 | Apache-2.0 OR MIT | M3 | SVG import |
 | dxf | 0.6.2 | MIT | M3 | DXF |
 | criterion (dev) | 0.8.2 | Apache-2.0 OR MIT | M4 | benchmarks |
@@ -596,7 +583,6 @@ owner's call.
 | Face references break after edits (topological naming) | medium | M3 | tags derive from generating features, planar faces only, explicit error state; geometric fallback |
 | egui on phones: text entry, small targets, no screen-reader support | high | usability, accessibility | in-app keypad, phone layout, DOM overlay for names; DOM-UI rewrite of the panels kept as a costed option |
 | WebGL2 context loss on mobile | medium | blank viewport | rebuild GL resources from the cached mesh on context restore |
-| ezpz does not cover our constraint set or cannot report conflicts | medium | M2 | gate with a written fallback design |
 | Other tracks decide the shared format differently | high | rework in pc-doc | all format knowledge lives in one crate; v1 behaviour is frozen by fixtures; SHARED.md lists every assumption |
 | Main-thread rebuild freezes the UI on large models before M4 | medium | usability | debounce, triangle budget warning, move the worker earlier if M1 measurements are bad |
 | wasm download too large | unknown | load time | measure at M0; `opt-level="s"`, LTO, wasm-opt; trim egui features |
@@ -623,7 +609,7 @@ without unsafe code, so in principle they compile for `aarch64-apple-ios` and `a
   XCFramework and per-ABI `.so` files), larger app binaries, and the swift and kotlin tracks would no
   longer be independent implementations, which weakens the value of having four implementations check
   each other.
-- **Not established**: that manifold-rust and ezpz build for the mobile targets (not attempted; no
+- **Not established**: that manifold-rust builds for the mobile targets (not attempted; no
   mobile target is installed here), binary size, UniFFI's exact licence obligations.
 - **Suggested position**: keep the phone tracks native as planned; keep `pc-doc`, `pc-geom`, `pc-kernel`
   and `pc-eval` free of browser dependencies so the option stays open at no cost; revisit only if a

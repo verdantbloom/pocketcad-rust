@@ -2,9 +2,21 @@
 
 Parametric CAD (FreeCAD-style): Rust compiled to WASM, in the browser. Part of [pocketcad](https://github.com/verdantbloom/pocketcad).
 
-Status: milestone M0. It opens, edits and saves version 1 `.pcad` files: boxes, cylinders, spheres, extruded
-polygons, moves and turns, unions, subtractions and intersections. It shows the solid and its volume and exports
-binary STL. No undo, picking or sketches yet; [SPEC.md](SPEC.md) says what comes next.
+Status: M0 and most of M2. It opens, edits and saves `.pcad` files of version 1 (boxes, cylinders, spheres,
+extruded polygons, moves and turns, unions, subtractions and intersections) and of version 2 with sketches: lines,
+arcs, circles and points on the XY, XZ or YZ plane, held by 17 kinds of constraints, and pads and pockets made from
+them. It shows the solid and its volume, undoes and redoes every change, and exports binary STL. Not there yet:
+picking on the solid, revolve, sketches on faces, trimming, expressions and STEP; [SPEC.md](SPEC.md) says what comes
+next.
+
+## Sketching
+
+*New sketch* asks for a plane. Draw with the tools above the view: click, or press and drag. New points snap to round
+numbers, to points and onto curves, and level and upright lines are kept so. With *Select*, click parts to select
+them and drag them to see what can still move; then add constraints on the left and type sizes on the right. Blue can
+move, green cannot. A change that contradicts a constraint is not made, and the message names those involved.
+*Finish sketch*, then *Pad* for a solid, or *Pocket* to cut into the result. A pocket is stored as a pad and a
+subtraction, and shown and deleted as one step. *Edit sketch* goes back at any time, and the solid follows.
 
 - [SPEC.md](SPEC.md): what gets built, milestone by milestone
 - [RESEARCH.md](RESEARCH.md): sources, and what was not verified
@@ -33,8 +45,8 @@ machine out of it. The first build downloads wasm-bindgen and wasm-opt.
 
 ## Test
 
-The tests read the shared fixtures from `../fixtures/cad`, where they are in a checkout of the pocketcad
-repository. Set `POCKETCAD_FIXTURES` to use another folder.
+The tests read the shared fixtures from `../fixtures/cad`, `cad-v2` and `cad-v2-solve`, where they are in a checkout
+of the pocketcad repository. Set `POCKETCAD_FIXTURES` to another `cad` folder; the other two are looked for beside it.
 
 ```sh
 cargo test --workspace                          # everything but the browser, interface included
@@ -47,8 +59,9 @@ node tests/browser/run.mjs                      # dist/ in headless Chrome and F
 ```
 
 The browser test needs Node 22 or newer, Chrome, Firefox and geckodriver, and no packages. It serves `dist/`
-under the content security policy of the live site, runs every fixture in WebAssembly, opens each through the
-file picker, edits numbers, reads back the saved files and STLs, and fails on any message in Chrome's console.
+under the content security policy of the live site, runs every fixture in WebAssembly, opens each document through
+the file picker, edits numbers, draws and constrains a plate with a hole, pads and pockets it with the mouse and with
+touches, reads back the saved files and STLs, and fails on any message in Chrome's console.
 
 After a change of dependencies, `node tools/licences.mjs` updates the notices and fails when a package is not
 under a permissive licence.
@@ -60,7 +73,7 @@ feedback-intake turns it into a **public** GitHub issue in this repo. It contain
 a picture of the window unless that is unticked, the app version, renderer, number of features and triangles,
 the error messages on the screen, the window size, page path, time and browser type. File and document names
 are kept out, as is everything the messages quote, and the document itself is not sent. The picture shows what
-is on the screen, feature names included. Nothing is sent before Send is pressed. If the service is there but
+is on the screen, with the names of the document, its steps and the parts of its sketches left out. Nothing is sent before Send is pressed. If the service is there but
 does not answer, the report waits in localStorage and goes later. On a host without the service the form says
 that it could not send, and everything else works.
 
@@ -71,6 +84,7 @@ The form is in `feedback/`, an unchanged copy of the feedback-intake client; `fe
 | Crate | Contents |
 |---|---|
 | `pc-geom` | Meshes, the shared vertex rules for every primitive, polygons, measures |
+| `pc-sketch` | Sketches: constraints, the solver, degrees of freedom, closed outlines. No outside packages |
 | `pc-doc` | The document: reading, checking, editing, saving. Unknown fields are kept |
 | `pc-kernel` | Booleans, through [manifold-rust](https://crates.io/crates/manifold-rust). The only crate that knows it |
 | `pc-eval` | From document to solid, with a cache per step |

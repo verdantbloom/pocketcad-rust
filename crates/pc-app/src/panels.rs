@@ -60,22 +60,23 @@ impl<P: Platform> App<P> {
                 self.export_stl();
             }
             ui.separator();
-            ui.add_enabled_ui(self.can_undo(), |ui| {
-                if self.button(ui, strings::UNDO) {
-                    self.undo();
-                }
-            });
-            ui.add_enabled_ui(self.can_redo(), |ui| {
-                if self.button(ui, strings::REDO) {
-                    self.redo();
-                }
-            });
+            // Not in a part of its own that is enabled as a whole: such a part does not wrap to the next row.
+            let undo = ui.add_enabled(self.can_undo(), egui::Button::new(strings::UNDO));
+            self.note(strings::UNDO, &undo);
+            if undo.clicked() {
+                self.undo();
+            }
+            let redo = ui.add_enabled(self.can_redo(), egui::Button::new(strings::REDO));
+            self.note(strings::REDO, &redo);
+            if redo.clicked() {
+                self.redo();
+            }
             ui.separator();
             if self.button(ui, strings::FIT) {
                 self.viewport.fit = true;
             }
-            let turning = self.editor.is_none();
-            ui.add_enabled_ui(turning, |ui| {
+            // A sketch is seen straight on.
+            if self.editor.is_none() {
                 ui.menu_button(strings::VIEW, |ui| {
                     for view in StandardView::ALL {
                         if ui.button(view.name()).clicked() {
@@ -83,11 +84,9 @@ impl<P: Platform> App<P> {
                             ui.close();
                         }
                     }
-                })
-            });
-            let perspective =
-                egui::Checkbox::new(&mut self.viewport.camera.perspective, strings::PERSPECTIVE);
-            ui.add_enabled(turning, perspective);
+                });
+                ui.checkbox(&mut self.viewport.camera.perspective, strings::PERSPECTIVE);
+            }
             ui.separator();
             ui.label(strings::NAME);
             if self.names_hidden {
@@ -262,6 +261,7 @@ impl<P: Platform> App<P> {
             (Shape::Cylinder { r, .. } | Shape::Sphere { r, .. }, "r") => Some(*r),
             (Shape::Cylinder { h, .. } | Shape::Extrude { h, .. } | Shape::Pad { h, .. }, "h") => Some(*h),
             (Shape::Pad { h2, .. }, "h2") => Some(*h2),
+            (Shape::Sketch(sketch), "offset") => Some(sketch.offset),
             (Shape::Cylinder { segments, .. } | Shape::Sphere { segments, .. }, "segments") => {
                 Some(f64::from(*segments))
             }

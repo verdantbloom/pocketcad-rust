@@ -1,6 +1,6 @@
 // Drives the built app (dist/) in headless Chrome and Firefox. Needs only Node 22 or newer and the browsers.
 //
-//   node tests/browser/run.mjs [chrome] [firefox]      default: both
+//   node tests/browser/run.mjs [chrome] [firefox] [touch]      default: chrome and firefox; touch is a part of chrome
 //
 // POCKETCAD_FIXTURES  the shared fixtures/cad folder, default ../fixtures/cad; cad-v2 and cad-v2-solve are beside it
 // CHROME, GECKODRIVER commands to use, default google-chrome and geckodriver
@@ -427,9 +427,71 @@ async function testSketchInChrome(c, url, width, height) {
   await c.send('Emulation.clearDeviceMetricsOverride');
 }
 
+/** Fingers on a phone: taps for the buttons, one finger draws and drags, two move and zoom the view. */
+async function testTouchInChrome(c, url) {
+  // Not a scale of 2: Chrome then reports the size of the canvas in device pixels as if the scale were 1.
+  await c.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await c.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
+  await c.goto(`${url}?test`);
+  await c.when('a new document', (s) => s.volume === 8000 && s.places.viewport[2] < 400);
+  const touch = async (type, ...points) => {
+    await c.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+    await c.run(FRAMES);
+  };
+  const tap = async (name) => {
+    const { x, y } = await c.place(name);
+    await touch('touchStart', [x, y]);
+    await touch('touchEnd');
+    await sleep(80);
+  };
+  /** From one place of the sketch to another, in millimetres. */
+  const swipe = async (from, to) => {
+    const { origin, scale } = (await c.state()).sketch;
+    const at = (t) => [0, 1].map((k) => origin[k] + (k ? -1 : 1) * scale * (from[k] + (to[k] - from[k]) * t));
+    await touch('touchStart', at(0));
+    for (let i = 1; i <= 5; i++) await touch('touchMove', at(i / 5));
+    await touch('touchEnd');
+    await sleep(80);
+  };
+  const entity = (s, id) => JSON.parse(s.document).features.at(-1).entities.find((e) => e.id === id);
+  await tap('New sketch');
+  await tap('sketch:XZ');
+  await c.when('the sketch', (s) => s.sketch);
+  await tap('tool:Rectangle');
+  await swipe([0, 0], [30, 20]);
+  await c.when('a rectangle', (s) => s.sketch.dof === 2);
+  await tap('tool:Circle');
+  await swipe([10, 10], [15, 10]);
+  await c.when('a circle', (s) => entity(s, 'c1')?.r === 5);
+  await tap('tool:Select');
+  await swipe([30, 20], [40, 25]);
+  const p2 = entity(await c.when('a moved corner', (s) => entity(s, 'p2').x > 35), 'p2');
+  assert.ok(Math.abs(p2.x - 40) < 1 && Math.abs(p2.y - 25) < 1, JSON.stringify(p2));
+  // A pinch zooms, and changes nothing in the sketch.
+  const before = await c.state();
+  const [x, y, w, h] = before.places.viewport;
+  const middle = [x + w / 2, y + h * 0.75];
+  const fingers = (d) => [[middle[0] - d, middle[1]], [middle[0] + d, middle[1]]];
+  await touch('touchStart', ...fingers(40));
+  for (let d = 50; d <= 90; d += 10) await touch('touchMove', ...fingers(d));
+  await touch('touchEnd');
+  const after = await c.when('a closer view', (s) => s.sketch.scale > before.sketch.scale * 1.3);
+  assert.equal(after.document, before.document);
+  await c.shot('sketch-touch-phone');
+  await tap('Finish sketch');
+  await tap('Pad');
+  await c.when('the pad', (s) => s.volume > 0 && s.volume !== 8000 && s.problems.length === 0);
+  await c.shot('sketch-pad-phone');
+  c.noComplaints();
+  await c.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await c.send('Emulation.clearDeviceMetricsOverride');
+  console.log('Chrome: sketched, dragged, pinched and padded with fingers in a window of 390 by 844');
+}
+
 async function testChrome(url, folder) {
   const c = await Chrome.start(folder);
   try {
+    if (browsers.includes('touch')) return await testTouchInChrome(c, url);
     await c.goto(`${url}?selftest`);
     await until('the page', () => c.run(READY));
     for (const [folder, list] of folders) {
@@ -565,6 +627,7 @@ async function testChrome(url, folder) {
 
     await testSketchInChrome(c, url, 1280, 1000);
     await testSketchInChrome(c, url, 390, 1500);
+    await testTouchInChrome(c, url);
     await c.goto(`${url}?test`);
     await c.when('a new document', (s) => s.volume === 8000);
     await c.open(hole.path);
@@ -573,7 +636,7 @@ async function testChrome(url, folder) {
     await c.type('r', '8');
 
     // On a phone the panels go below the view.
-    await c.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await c.when('the narrow layout', (s) => s.places.viewport[2] < 400);
     await c.shot('phone');
     c.noComplaints();
@@ -590,6 +653,9 @@ async function testChrome(url, folder) {
     c.complaints = [];
     await c.send('Emulation.clearDeviceMetricsOverride');
     await testFeedbackInChrome(c, url, folder);
+  } catch (e) {
+    await c.shot('failure');
+    throw e;
   } finally {
     await c.stop();
   }
@@ -773,7 +839,7 @@ const browsers = process.argv.length > 2 ? process.argv.slice(2) : ['chrome', 'f
 const folder = mkdtempSync(join(tmpdir(), 'pocketcad-'));
 const { server, url } = await serve();
 try {
-  if (browsers.includes('chrome')) await testChrome(url, folder);
+  if (browsers.includes('chrome') || browsers.includes('touch')) await testChrome(url, folder);
   if (browsers.includes('firefox')) await testFirefox(url);
 } finally {
   server.closeAllConnections();

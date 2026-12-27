@@ -1,7 +1,7 @@
 //! Editing sketches through the document.
 
 use pc_doc::{BooleanOp, Document, ErrorCode, FeatureType, Refused};
-use pc_sketch::{ConstraintType as T, EntityKind, Plane, analyse};
+use pc_sketch::{ConstraintType as T, Drag, EntityKind, Plane, analyse};
 use serde_json::{Value, json};
 
 /// A rectangle p1..p4 with l1..l4 from the origin outward, 40 by 20, fully constrained.
@@ -180,4 +180,38 @@ impl Rewire for Document {
         file["features"][feature]["input"] = json!(input);
         Document::parse(&file.to_string()).expect("valid")
     }
+}
+
+/// A staircase of 50 lines with 100 constraints in one piece. The time is printed, not checked.
+#[test]
+fn a_large_sketch_follows_a_drag() {
+    let doc = Document::default().with_new_sketch(Plane::XY, 0.0).expect("a sketch");
+    let doc = doc
+        .with_sketch(1, |s| {
+            let mut last = "origin".to_owned();
+            for i in 1..=50_u32 {
+                let next = s.point([f64::from(i / 2) * 5.0, f64::from(i.div_ceil(2)) * 5.0]);
+                let line = s.line(&last, &next, false);
+                let kind = if i % 2 == 1 { T::Vertical } else { T::Horizontal };
+                s.constrain(kind, &[&line], None);
+                if i > 1 {
+                    s.constrain(T::Distance, &[&last, &next], Some(5.0));
+                }
+                last = next;
+            }
+        })
+        .expect("solved");
+    let sketch = doc.sketch(1).expect("a sketch");
+    assert_eq!((sketch.constraints.len(), analyse(sketch).dof), (100, 1));
+    let end = sketch.entities.iter().rposition(|e| matches!(e.kind, EntityKind::Point { .. }));
+    let end = end.expect("a point");
+    let [x, y] = sketch.at(end);
+    let mut drag = Drag::new(sketch).expect("solved");
+    let start = std::time::Instant::now();
+    for i in 1..=20 {
+        assert!(drag.pull(&[(end, [x, y + f64::from(i)])], &[]));
+    }
+    println!("{:.2} ms for each step of a drag", start.elapsed().as_secs_f64() * 50.0);
+    let [u, v] = drag.sketch().at(end);
+    assert!((u - x).abs() < 1e-6 && (v - y - 20.0).abs() < 0.1, "{u} {v}");
 }

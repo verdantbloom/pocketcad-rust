@@ -533,6 +533,12 @@ fn pads_stand_on_their_planes() {
         let mut r = Robot::new();
         r.plate(plane);
         r.enter("field:offset", "7");
+        // The arrow keys step from the number that is there.
+        r.click("field:offset");
+        r.key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(r.sketch().offset, 8.0);
+        r.key(Key::ArrowDown, Modifiers::NONE);
+        r.key(Key::Enter, Modifiers::NONE);
         r.click("Finish sketch");
         r.click("Pad");
         let bounds = r.app.result.solid.as_ref().expect("a solid").bounds;
