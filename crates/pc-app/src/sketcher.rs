@@ -25,6 +25,9 @@ const REACH_TOUCH: f32 = 18.0;
 /// The smallest step new points snap to, in screen points.
 const SNAP: f64 = 5.0;
 
+/// The view of an empty sketch shows at least this much on each side of the origin, in millimetres.
+const EMPTY_REACH: f64 = 40.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
@@ -383,7 +386,15 @@ impl<P: Platform> App<P> {
     pub(crate) fn edit_sketch(&mut self, feature: usize) {
         self.use_drafts();
         let Some(sketch) = self.doc.sketch(feature) else { return };
-        self.viewport.look_at(sketch.plane, sketch.offset, bounds_of(sketch));
+        let bounds = bounds_of(sketch).filter(|b| b.diagonal() > 1e-3).or_else(|| {
+            // Nothing is drawn yet, so show the origin and all of the part, when it is larger than the usual view.
+            let b = self.result.solid.as_ref()?.bounds;
+            let reach = b.min.iter().chain(&b.max).fold(0.0_f64, |m, x| m.max(x.abs()));
+            let zero = |k: usize| (b.min[k].min(0.0), b.max[k].max(0.0));
+            let (x, y, z) = (zero(0), zero(1), zero(2));
+            (reach > EMPTY_REACH).then_some(Aabb { min: [x.0, y.0, z.0], max: [x.1, y.1, z.1] })
+        });
+        self.viewport.look_at(sketch.plane, sketch.offset, bounds);
         self.editor = Some(Editor::new(&self.doc, feature, self.selected));
         self.selected = feature;
         self.show_outline();

@@ -233,6 +233,31 @@ impl System {
     }
 }
 
+impl System {
+    /// Takes the noise of the arithmetic out of solved values: what only trembled is as it was `before`, and what
+    /// moved gets no more than 12 decimals. Does nothing when the constraints would not be met as well.
+    fn tidy(&self, values: &mut Vec<f64>, before: &[f64]) {
+        let tidied: Vec<f64> = values
+            .iter()
+            .zip(before)
+            .map(|(&value, &old)| {
+                let round = (value * 1e12).round() / 1e12 + 0.0;
+                let still = (value - old).abs() <= 1e-12 * old.abs().max(1.0);
+                if still {
+                    old
+                } else if round.is_finite() {
+                    round
+                } else {
+                    value
+                }
+            })
+            .collect();
+        if self.worst(&tidied) <= SOLVED {
+            *values = tidied;
+        }
+    }
+}
+
 /// The sketch with coordinates that meet its constraints. Sides, and the places held by `fix`, are those of the
 /// coordinates it has. A sketch that is solved already comes back unchanged.
 pub fn solve(sketch: &Sketch) -> Result<Sketch, Failure> {
@@ -242,7 +267,8 @@ pub fn solve(sketch: &Sketch) -> Result<Sketch, Failure> {
     let system = System::new(sketch);
     let start = system.unknowns.read(sketch);
     match system.meet(&start) {
-        Ok(values) => {
+        Ok(mut values) => {
+            system.tidy(&mut values, &start);
             let mut solved = sketch.clone();
             system.unknowns.write(&mut solved, &values);
             if solved.check_sizes().is_empty() { Ok(solved) } else { Err(Failure::Collapsed) }
@@ -368,12 +394,7 @@ impl Drag {
                 self.system.descend(group, &mut values, &[], 60);
             }
         }
-        // What only trembled in the last digits stays as it was.
-        for (value, old) in values.iter_mut().zip(before) {
-            if (*value - old).abs() <= 1e-12 * old.abs().max(1.0) {
-                *value = old;
-            }
-        }
+        self.system.tidy(&mut values, &before);
         if !(self.system.worst(&values) <= SOLVED) {
             return false;
         }

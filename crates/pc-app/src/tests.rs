@@ -630,6 +630,8 @@ fn dragging_moves_what_is_free() {
 fn conflicts_and_repeats_are_explained() {
     let mut r = Robot::new();
     r.plate("XY");
+    // What was typed is what is stored.
+    assert_eq!((r.point("origin"), r.point("p2"), r.point("p4")), ([0.0; 2], [60.0, 40.0], [20.0, 15.0]));
     let before = r.app.doc.clone();
     // The far side is 60 long already: saying so again is needless, saying 50 is wrong.
     r.constrain("distance", &["l3"]);

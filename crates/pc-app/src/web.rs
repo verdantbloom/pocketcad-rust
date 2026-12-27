@@ -253,7 +253,17 @@ pub fn test_crash() {
 /// Runs one shared fixture. The result starts with `pass` or `FAIL`.
 #[wasm_bindgen]
 pub fn check_fixture(pcad: &str, expected: &str) -> String {
-    match conformance::check(&mut Evaluator::new(ManifoldKernel), pcad, expected) {
+    verdict(conformance::check(&mut Evaluator::new(ManifoldKernel), pcad, expected))
+}
+
+/// Runs one shared fixture of the solver, in the same way.
+#[wasm_bindgen]
+pub fn check_solve_fixture(case: &str) -> String {
+    verdict(conformance::check_solve(case))
+}
+
+fn verdict(result: Result<String, String>) -> String {
+    match result {
         Ok(line) => format!("pass {line}"),
         Err(line) => format!("FAIL {line}"),
     }

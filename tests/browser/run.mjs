@@ -2,7 +2,7 @@
 //
 //   node tests/browser/run.mjs [chrome] [firefox]      default: both
 //
-// POCKETCAD_FIXTURES  the shared fixtures/cad folder, default ../fixtures/cad
+// POCKETCAD_FIXTURES  the shared fixtures/cad folder, default ../fixtures/cad; cad-v2 and cad-v2-solve are beside it
 // CHROME, GECKODRIVER commands to use, default google-chrome and geckodriver
 // SHOTS               a folder for screenshots, default none
 // TIMES               when set, prints the time of every fixture
@@ -16,15 +16,18 @@ import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { testFeedback } from './feedback.mjs';
+import { testSketch } from './sketch.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const FIXTURES = resolve(process.env.POCKETCAD_FIXTURES ?? join(ROOT, '../fixtures/cad'));
 /** Page script: the bindings exist before the module behind them is ready, and fail until then. */
 const READY = `(() => { try { window.wasmBindings.test_snapshot(); return true; } catch { return false; } })()`;
+/** Page script: waits until the page has drawn twice more, however slow the computer is. */
+const FRAMES = 'new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => done(1)))))';
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /** Calls `read` until it gives something, or fails after `seconds`. */
-async function until(what, read, seconds = 20) {
+async function until(what, read, seconds = 60) {
   const end = Date.now() + seconds * 1000;
   for (;;) {
     const value = await read();
@@ -34,14 +37,22 @@ async function until(what, read, seconds = 20) {
   }
 }
 
-const fixtures = readdirSync(FIXTURES, { recursive: true, encoding: 'utf8' })
-  .filter((f) => f.endsWith('.pcad'))
+const read = (folder) =>
+  readdirSync(folder, { recursive: true, encoding: 'utf8' })
+    .filter((f) => f.endsWith('.pcad'))
+    .sort()
+    .map((file) => {
+      const path = join(folder, file);
+      const expected = readFileSync(path.replace(/\.pcad$/, '.expected.json'), 'utf8');
+      return { name: file.slice(0, -5), path, pcad: readFileSync(path, 'utf8'), expected };
+    });
+const fixtures = read(FIXTURES);
+const sketches = read(join(FIXTURES, '../cad-v2'));
+const SOLVE = join(FIXTURES, '../cad-v2-solve');
+const solving = readdirSync(SOLVE)
   .sort()
-  .map((file) => {
-    const path = join(FIXTURES, file);
-    const expected = readFileSync(path.replace(/\.pcad$/, '.expected.json'), 'utf8');
-    return { name: file.slice(0, -5), path, pcad: readFileSync(path, 'utf8'), expected };
-  });
+  .map((file) => ({ name: file.slice(0, -5), solve: readFileSync(join(SOLVE, file), 'utf8') }));
+const folders = Object.entries({ cad: fixtures, 'cad-v2': sketches, 'cad-v2-solve': solving });
 const fixture = (name) => fixtures.find((f) => f.name === name);
 
 /** The policy of the live site. */
@@ -133,7 +144,8 @@ function near(got, want, what, relative = 1e-6) {
 /** Runs in the page: every fixture through the core compiled to WebAssembly. */
 const SELFTEST = `(list) => list.map((f) => {
   const start = performance.now();
-  const line = window.wasmBindings.check_fixture(f.pcad, f.expected);
+  const app = window.wasmBindings;
+  const line = f.solve ? app.check_solve_fixture(f.solve) : app.check_fixture(f.pcad, f.expected);
   return { name: f.name, line, ms: performance.now() - start };
 })`;
 
@@ -251,7 +263,10 @@ class Chrome {
       const now = (await this.state())?.places[name];
       const still = now && String(now) === before;
       before = String(now);
-      if (!still) await sleep(60);
+      if (!still) {
+        await this.run(FRAMES);
+        await sleep(60);
+      }
       return still && now;
     });
     return { x: x + w / 2, y: y + h / 2 };
@@ -262,10 +277,14 @@ class Chrome {
   }
 
   async click(name) {
-    const at = await this.place(name);
+    await this.clickAt(await this.place(name));
+  }
+
+  async clickAt(at) {
     await this.mouse('mouseMoved', at);
     await this.mouse('mousePressed', at, { button: 'left', buttons: 1, clickCount: 1 });
     await this.mouse('mouseReleased', at, { button: 'left', clickCount: 1 });
+    await this.run(FRAMES);
     await sleep(80);
   }
 
@@ -383,12 +402,39 @@ async function testFeedbackInChrome(c, url, folder) {
   c.noComplaints();
 }
 
+/** Sketching, in a window as wide as given. */
+async function testSketchInChrome(c, url, width, height) {
+  await c.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+  await c.goto(`${url}?test`);
+  await c.when('a new document', (s) => s.volume === 8000 && s.places.viewport[2] <= width);
+  await testSketch(`Chrome-${width}`, {
+    run: (expression) => c.run(expression),
+    state: () => c.state(),
+    when: (what, test) => c.when(what, test),
+    click: (name) => c.click(name),
+    clickAt: (at) => c.clickAt(at),
+    write: async (text) => {
+      await sleep(150);
+      await c.send('Input.insertText', { text });
+      await sleep(80);
+      await c.key('Enter', 13, '\r');
+    },
+    screenshot: async () => (await c.send('Page.captureScreenshot', { format: 'png' })).data,
+  });
+  c.noComplaints();
+  await until('the download', () => readdirSync(c.downloads).some((f) => f.endsWith('.pcad')));
+  for (const file of readdirSync(c.downloads)) rmSync(join(c.downloads, file));
+  await c.send('Emulation.clearDeviceMetricsOverride');
+}
+
 async function testChrome(url, folder) {
   const c = await Chrome.start(folder);
   try {
     await c.goto(`${url}?selftest`);
     await until('the page', () => c.run(READY));
-    reportSelftest('Chrome', await c.run(`(${SELFTEST})(${JSON.stringify(fixtures)})`));
+    for (const [folder, list] of folders) {
+      reportSelftest(`Chrome, ${folder}`, await c.run(`(${SELFTEST})(${JSON.stringify(list)})`));
+    }
 
     await c.goto(`${url}?test`);
     const first = await c.when('the first frame', (s) => s.volume === 8000);
@@ -419,6 +465,25 @@ async function testChrome(url, folder) {
       }
     }
     console.log(`Chrome: ${fixtures.length} fixtures opened through the file picker`);
+    c.noComplaints();
+
+    for (const f of sketches) {
+      const expected = JSON.parse(f.expected);
+      await c.open(f.path);
+      if (expected.volume) {
+        const s = await c.when(f.name, (s) => s.dialog === null && s.volume && sameContent(s, f));
+        near(s.volume, expected.volume, f.name, 1e-3);
+        assert.deepEqual(s.problems, []);
+      } else {
+        const s = await c.when(f.name, (s) => s.dialog || (sameContent(s, f) && s.problems.length > 0));
+        if (s.dialog) {
+          assert.ok(s.dialog.lines.join('').length > 0, f.name);
+          await c.click('Close');
+          await c.when('the message to close', (s) => s.dialog === null);
+        }
+      }
+    }
+    console.log(`Chrome: ${sketches.length} sketch fixtures opened through the file picker`);
     c.noComplaints();
 
     // A number changes, the volume follows, and the saved file is version 1 and opens again.
@@ -498,6 +563,15 @@ async function testChrome(url, folder) {
     await c.click('Fit');
     await c.when('the part to fit again', (s) => Math.abs(s.camera.height - start.height) < 1e-6);
 
+    await testSketchInChrome(c, url, 1280, 1000);
+    await testSketchInChrome(c, url, 390, 1500);
+    await c.goto(`${url}?test`);
+    await c.when('a new document', (s) => s.volume === 8000);
+    await c.open(hole.path);
+    await c.when('the hole', (s) => sameDocument(s, hole));
+    await c.click(`feature:${tool.id}`);
+    await c.type('r', '8');
+
     // On a phone the panels go below the view.
     await c.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await c.when('the narrow layout', (s) => s.places.viewport[2] < 400);
@@ -519,6 +593,12 @@ async function testChrome(url, folder) {
   } finally {
     await c.stop();
   }
+}
+
+/** Like sameDocument, for files that may be saved in a lower version than they have. */
+function sameContent(state, f) {
+  const content = ({ name, features, root }) => JSON.stringify([name, features, root]);
+  return content(JSON.parse(state.document)) === content(JSON.parse(f.pcad));
 }
 
 function sameDocument(state, f) {
@@ -552,7 +632,9 @@ async function testFirefox(url) {
 
     await call('POST', `${session}/url`, { url: `${url}?selftest` });
     await until('the page', () => run(`return ${READY}`));
-    reportSelftest('Firefox', await run(`return (${SELFTEST})(arguments[0])`, fixtures));
+    for (const [folder, list] of folders) {
+      reportSelftest(`Firefox, ${folder}`, await run(`return (${SELFTEST})(arguments[0])`, list));
+    }
 
     await call('POST', `${session}/url`, { url: `${url}?test` });
     const state = async () => JSON.parse((await run(`return ${READY} ? window.wasmBindings.test_snapshot() : ''`)) || 'null');
@@ -593,6 +675,62 @@ async function testFirefox(url) {
     assert.equal(await run('return document.getElementById("message").textContent'), '');
     console.log('Firefox: interface started, an edited number changed the volume');
 
+    const act = (type, id, actions) => call('POST', `${session}/actions`, { actions: [{ type, id, actions }] });
+    const clickAt = async ({ x, y }) => {
+      await act('pointer', 'mouse', [
+        { type: 'pointerMove', x: Math.round(x), y: Math.round(y) },
+        { type: 'pause', duration: 60 },
+        { type: 'pointerDown', button: 0 },
+        { type: 'pause', duration: 60 },
+        { type: 'pointerUp', button: 0 },
+      ]);
+      await run(`return ${FRAMES}`);
+      await sleep(80);
+    };
+    /** Waits for a place to appear and to stay where it is. */
+    const click = async (name) => {
+      let before = '';
+      const [x, y, w, h] = await until(`${name} on the screen`, async () => {
+        const now = (await state()).places[name];
+        const still = now && String(now) === before;
+        before = String(now);
+        if (!still) {
+          await run(`return ${FRAMES}`);
+          await sleep(60);
+        }
+        return still && now;
+      });
+      await clickAt({ x: x + w / 2, y: y + h / 2 });
+    };
+    await call('POST', `${session}/window/rect`, { width: 1280, height: 1100 });
+    await call('POST', `${session}/url`, { url: `${url}?test` });
+    await until('a new document', state);
+    await testSketch('Firefox', {
+      run: (expression) => run(`return (0, eval)(arguments[0])`, expression),
+      state,
+      when: async (what, test) => {
+        let last;
+        return until(what, async () => {
+          last = await state();
+          return last && test(last) ? last : undefined;
+        }).catch((e) => {
+          throw new Error(`${e.message}\nstate: ${JSON.stringify(last)}`);
+        });
+      },
+      click,
+      clickAt,
+      write: async (text) => {
+        await sleep(150);
+        const typed = [...`${text}\uE007`].flatMap((value) => [
+          { type: 'keyDown', value },
+          { type: 'keyUp', value },
+          { type: 'pause', duration: 60 },
+        ]);
+        await act('key', 'keyboard', typed);
+      },
+      screenshot: () => call('GET', `${session}/screenshot`),
+    });
+
     // The feedback form, after dropping in a document whose name must not get out.
     const drop = (text) => {
       const data = new DataTransfer();
@@ -604,7 +742,6 @@ async function testFirefox(url) {
     await run(`(${drop})(arguments[0])`, PRIVATE);
     await until('the private document', async () => (await state()).document.includes('Secret plans'));
     await sleep(300);
-    const act = (type, id, actions) => call('POST', `${session}/actions`, { actions: [{ type, id, actions }] });
     const browser = {
       run: (expression) => run(`return (0, eval)(arguments[0])`, expression),
       state,
