@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pc_geom::{Vec2, Vec3, polygon};
 use serde_json::{Map, Value};
 
+use crate::feature::{RIMS, SKETCH};
 use crate::sketch::read_sketch;
-use crate::{BooleanOp, Diagnostic, ErrorCode, Feature, FeatureType, Shape};
+use crate::{BooleanOp, Cut, Diagnostic, Edges, ErrorCode, Feature, FeatureType, Place, Rim, Shape};
 
 pub const MIN_SEGMENTS: u32 = 3;
 pub const MAX_SEGMENTS: u32 = 1024;
@@ -20,13 +21,19 @@ pub(crate) fn show(value: Option<&Value>) -> String {
     if text.chars().count() > 40 { text.chars().take(37).chain("...".chars()).collect() } else { text }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Version {
+#[derive(Clone, Copy)]
+enum Version<'a> {
     One,
-    /// With or without "sketch" in `requires`.
-    Two {
-        sketch: bool,
-    },
+    /// With the names in `requires`.
+    Two(&'a [&'a str]),
+}
+
+/// What an earlier feature that can have rims is made from.
+#[derive(Clone, Default)]
+struct Prism {
+    is_pad: bool,
+    /// Where it has rims already.
+    places: Vec<Place>,
 }
 
 /// Reads the fields of one feature and collects every problem on the way.
@@ -37,7 +44,9 @@ struct Fields<'a> {
     earlier: &'a HashSet<&'a str>,
     /// Those of them that are sketches.
     sketches: &'a HashSet<&'a str>,
-    version: Version,
+    /// Those that can have rims.
+    prisms: &'a HashMap<&'a str, Prism>,
+    version: Version<'a>,
     all: &'a HashSet<&'a str>,
     problems: Vec<String>,
 }
@@ -78,14 +87,12 @@ impl Fields<'_> {
         None
     }
 
-    fn segments(&mut self) -> Option<u32> {
+    fn segments(&mut self, least: u32) -> Option<u32> {
         let n = self.number("\"segments\"", self.object.get("segments"))?;
-        if n.fract() == 0.0 && (f64::from(MIN_SEGMENTS)..=f64::from(MAX_SEGMENTS)).contains(&n) {
+        if n.fract() == 0.0 && (f64::from(least)..=f64::from(MAX_SEGMENTS)).contains(&n) {
             return Some(n as u32);
         }
-        self.problem(format!(
-            "\"segments\" must be a whole number from {MIN_SEGMENTS} to {MAX_SEGMENTS}, not {n}"
-        ));
+        self.problem(format!("\"segments\" must be a whole number from {least} to {MAX_SEGMENTS}, not {n}"));
         None
     }
 
@@ -171,14 +178,93 @@ impl Fields<'_> {
         (inputs.len() == list.len()).then_some(inputs)
     }
 
+    /// A list of different names. Some(None) when the field is not there.
+    fn names(&mut self, field: &str) -> Option<Option<Vec<String>>> {
+        let Some(value) = self.object.get(field) else {
+            return Some(None);
+        };
+        let names = value.as_array().filter(|list| !list.is_empty()).and_then(|list| {
+            list.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<String>>>()
+        });
+        let Some(names) = names else {
+            self.problem(format!("\"{field}\" must be a list of at least one name"));
+            return None;
+        };
+        if let Some(i) = (1..names.len()).find(|&i| names[..i].contains(&names[i])) {
+            self.problem(format!("\"{field}\" lists {} more than once", show(Some(&value[i]))));
+            return None;
+        }
+        Some(Some(names))
+    }
+
+    fn rim(&mut self, kind: FeatureType) -> Option<Rim> {
+        let input = self.input("input", self.object.get("input"), false);
+        let prism = input.as_ref().and_then(|id| self.prisms.get(id.as_str()));
+        if let (Some(id), None) = (&input, prism) {
+            let id = show(Some(&id.as_str().into()));
+            self.problem(format!(
+                "input {id} has no outline to round or bevel; it must be a box, cylinder, extrude or pad, or a round or bevel of one"
+            ));
+        }
+        let word = self.object.get("at");
+        let at = word.and_then(Value::as_str).and_then(Place::from_name);
+        match (at, prism) {
+            (None, _) => {
+                self.problem(format!(
+                    "\"at\" must be \"top\", \"bottom\", \"mouth\" or \"foot\", not {}",
+                    show(word)
+                ));
+            }
+            (Some(at), Some(prism)) => {
+                if at.on_plane() && !prism.is_pad {
+                    self.problem(format!("only a pad has a \"{}\"", at.as_str()));
+                }
+                if let Some(other) = prism.places.iter().find(|p| !at.goes_with(**p)) {
+                    self.problem(format!(
+                        "\"{}\" does not go with \"{}\" on the same solid",
+                        at.as_str(),
+                        other.as_str()
+                    ));
+                }
+            }
+            _ => {}
+        }
+        let cut = if kind == FeatureType::Round {
+            let (r, segments) = (self.size("r"), self.segments(1));
+            r.zip(segments).map(|(r, segments)| Cut::Round { r, segments })
+        } else {
+            let d = self.size("d");
+            let d2 = if self.object.contains_key("d2") { self.size("d2") } else { d };
+            d.zip(d2).map(|(d, d2)| Cut::Bevel { d, d2 })
+        };
+        let edges = match (self.names("loops")?, self.names("sides")?) {
+            (None, None) => Edges::All,
+            (Some(_), Some(_)) => {
+                self.problem("\"loops\" and \"sides\" cannot be used together".into());
+                return None;
+            }
+            (Some(loops), None) => {
+                if prism.is_some_and(|p| !p.is_pad) {
+                    self.problem("only a pad has \"loops\" to name".into());
+                }
+                Edges::Loops(loops)
+            }
+            (None, Some(sides)) => Edges::Sides(sides),
+        };
+        Some(Rim { input: input?, at: at?, cut: cut?, edges })
+    }
+
     fn shape(&mut self) -> Option<Shape> {
         let name = self.object.get("type");
         let known = name.and_then(Value::as_str).and_then(FeatureType::from_name);
-        let new = matches!(known, Some(FeatureType::Sketch | FeatureType::Pad));
-        if new && self.version == (Version::Two { sketch: false }) {
-            self.problem(format!("{} needs \"sketch\" in \"requires\" of the document", show(name)));
+        let capability = known.and_then(FeatureType::capability);
+        if let (Some(needed), Version::Two(names)) = (capability, self.version)
+            && !names.contains(&needed)
+        {
+            self.problem(format!("{} needs \"{needed}\" in \"requires\" of the document", show(name)));
         }
-        let Some(kind) = known.filter(|_| !new || self.version != Version::One) else {
+        let readable = capability.is_none() || matches!(self.version, Version::Two(_));
+        let Some(kind) = known.filter(|_| readable) else {
             self.problem(match name {
                 None => "\"type\" is missing".into(),
                 Some(_) => format!("unknown feature type {}", show(name)),
@@ -192,11 +278,11 @@ impl Fields<'_> {
                 Shape::Box { size: [x?, y?, z?] }
             }
             FeatureType::Cylinder => {
-                let (r, h, segments) = (self.size("r"), self.size("h"), self.segments());
+                let (r, h, segments) = (self.size("r"), self.size("h"), self.segments(MIN_SEGMENTS));
                 Shape::Cylinder { r: r?, h: h?, segments: segments? }
             }
             FeatureType::Sphere => {
-                let (r, segments) = (self.size("r"), self.segments());
+                let (r, segments) = (self.size("r"), self.segments(MIN_SEGMENTS));
                 Shape::Sphere { r: r?, segments: segments? }
             }
             FeatureType::Extrude => {
@@ -223,6 +309,7 @@ impl Fields<'_> {
                 }
                 Shape::Pad { sketch: sketch?, h: h?, h2: h2? }
             }
+            FeatureType::Round | FeatureType::Bevel => Shape::Rim(self.rim(kind)?),
             FeatureType::Union => Shape::Boolean { op: BooleanOp::Union, inputs: self.inputs()? },
             FeatureType::Subtract => Shape::Boolean { op: BooleanOp::Subtract, inputs: self.inputs()? },
             FeatureType::Intersect => Shape::Boolean { op: BooleanOp::Intersect, inputs: self.inputs()? },
@@ -234,9 +321,6 @@ pub(crate) fn is_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-/// The one capability of version 2 this app has.
-pub(crate) const SKETCH: &str = "sketch";
-
 /// The names in `requires`. A missing capability is reported before anything else in the file is judged.
 fn required(document: &Object) -> Result<Vec<&str>, Diagnostic> {
     let Some(value) = document.get("requires") else {
@@ -245,7 +329,7 @@ fn required(document: &Object) -> Result<Vec<&str>, Diagnostic> {
     let names: Option<Vec<&str>> = value.as_array().and_then(|list| list.iter().map(Value::as_str).collect());
     let names = names.ok_or_else(|| Diagnostic::document("\"requires\" must be a list of names."))?;
     let missing: Vec<String> =
-        names.iter().filter(|n| **n != SKETCH).map(|n| show(Some(&Value::from(*n)))).collect();
+        names.iter().filter(|n| ![SKETCH, RIMS].contains(*n)).map(|n| show(Some(&Value::from(*n)))).collect();
     if missing.is_empty() {
         return Ok(names);
     }
@@ -266,10 +350,14 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
             show(format)
         ));
     }
+    let names;
     let version = match document.get("version").and_then(Value::as_f64) {
         Some(1.0) => Version::One,
         Some(2.0) => match required(document) {
-            Ok(names) => Version::Two { sketch: names.contains(&SKETCH) },
+            Ok(listed) => {
+                names = listed;
+                Version::Two(&names)
+            }
             Err(problem) => return Err(vec![problem]),
         },
         _ => {
@@ -288,7 +376,7 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
         out.push(Diagnostic::document("\"name\" must be text."));
     }
     let all: HashSet<&str> = list.iter().filter_map(|f| f.get("id")?.as_str()).collect();
-    let (mut earlier, mut sketches) = (HashSet::new(), HashSet::new());
+    let (mut earlier, mut sketches, mut prisms) = (HashSet::new(), HashSet::new(), HashMap::new());
     let mut features = Vec::with_capacity(list.len());
     for (index, value) in list.iter().enumerate() {
         let Some(object) = value.as_object() else {
@@ -301,6 +389,7 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
             object,
             earlier: &earlier,
             sketches: &sketches,
+            prisms: &prisms,
             version,
             all: &all,
             problems: Vec::new(),
@@ -320,11 +409,31 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
                 None => Diagnostic::document(format!("Feature number {}: {problem}.", index + 1)),
             });
         }
+        let kind = object.get("type").and_then(Value::as_str).and_then(FeatureType::from_name);
+        if let (Some(id), Some(kind)) = (id, kind) {
+            // Judged by its type even when it has faults, so that one fault is not reported again further on.
+            let prism = match (kind, &shape) {
+                (FeatureType::Box | FeatureType::Cylinder | FeatureType::Extrude, _) => {
+                    Some(Prism::default())
+                }
+                (_, Some(Shape::Rim(rim))) => {
+                    prisms.get(rim.input.as_str()).cloned().map(|mut prism: Prism| {
+                        prism.places.push(rim.at);
+                        prism
+                    })
+                }
+                (FeatureType::Pad | FeatureType::Round | FeatureType::Bevel, _) => {
+                    Some(Prism { is_pad: true, places: vec![] })
+                }
+                _ => None,
+            };
+            prisms.extend(prism.map(|p| (id, p)));
+        }
         if let (Some(id), Some(shape)) = (id, shape) {
             features.push(Feature { id: id.into(), shape });
         }
         earlier.extend(id);
-        if object.get("type").and_then(Value::as_str) == Some(SKETCH) {
+        if kind == Some(FeatureType::Sketch) {
             sketches.extend(id);
         }
     }

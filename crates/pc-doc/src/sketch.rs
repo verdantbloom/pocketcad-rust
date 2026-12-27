@@ -5,7 +5,8 @@ use std::fmt;
 
 use pc_geom::Vec2;
 use pc_sketch::{
-    Constraint, ConstraintType, Drag, Entity, EntityKind, Failure, Plane, Sketch, ValueRule, solve,
+    Constraint, ConstraintType, CornerCut, CornerFault, Drag, Entity, EntityKind, Failure, Plane, Sketch,
+    ValueRule, plan_corner, solve,
 };
 use serde_json::{Map, Value, json};
 
@@ -231,6 +232,22 @@ pub enum Refused {
     Invalid(Vec<Diagnostic>),
 }
 
+/// Why a corner was not rounded or bevelled.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CornerRefused {
+    Fault(CornerFault),
+    Other(Refused),
+}
+
+/// Ids of what a rounded or bevelled corner added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Corner {
+    /// The arc or line in the corner.
+    pub curve: String,
+    /// The constraints with its sizes: one radius or two distances.
+    pub sizes: Vec<String>,
+}
+
 /// A sketch while it is changed: its JSON, so that whatever this app does not know is kept.
 pub struct SketchDraft<'a>(&'a mut Object);
 
@@ -353,6 +370,63 @@ impl<'a> SketchDraft<'a> {
         });
     }
 
+    /// Rounds or bevels the corner of two lines. Changes nothing when that is refused.
+    pub fn cut_corner(&mut self, lines: [&str; 2], cut: CornerCut) -> Result<Corner, CornerRefused> {
+        use ConstraintType as T;
+        let sketch = self.read().map_err(CornerRefused::Other)?;
+        let [Some(one), Some(two)] = lines.map(|l| sketch.find(l)) else {
+            return Err(CornerRefused::Fault(CornerFault::Corner));
+        };
+        let plan = plan_corner(&sketch, [one, two], cut).map_err(CornerRefused::Fault)?;
+        let id = |entity: usize| sketch.entities[entity].id.as_str();
+        let ends = plan.ends.map(id);
+        let tips = plan.tips.map(|p| self.point(p));
+
+        // Lengths and middles are those of the full side.
+        for (line, at) in lines.into_iter().zip([one, two]) {
+            let whole =
+                |k: &&Constraint| matches!(k.kind, Some(T::Equal | T::Midpoint)) && k.refs.contains(&at);
+            let users: Vec<&str> = sketch.constraints.iter().filter(whole).map(|k| k.id.as_str()).collect();
+            if let (false, EntityKind::Line { a, b }) = (users.is_empty(), &sketch.entities[at].kind) {
+                let side = self.line(id(*a), id(*b), true);
+                for user in users {
+                    let refs = self.item(user).and_then(|k| k["refs"].as_array_mut()).expect("read before");
+                    refs.iter_mut().filter(|r| **r == *line).for_each(|r| *r = side.clone().into());
+                }
+            }
+        }
+        for k in 0..2 {
+            for field in ["a", "b"] {
+                let item = self.item(lines[k]).expect("read before");
+                if item[field] == *ends[k] {
+                    item[field] = tips[k].clone().into();
+                }
+            }
+        }
+        for k in 0..2 {
+            self.constrain(T::PointOn, &[ends[k], lines[k]], None);
+        }
+        Ok(match (cut, plan.center) {
+            (CornerCut::Fillet { r, segments }, Some(center)) => {
+                let center = self.point(center);
+                let [start, end] = if plan.forward { [&tips[0], &tips[1]] } else { [&tips[1], &tips[0]] };
+                let curve = self.arc([&center, start, end], segments, false);
+                for k in 0..2 {
+                    self.constrain(T::Tangent, &[lines[k], &curve, &tips[k]], None);
+                }
+                let size = self.constrain(T::Radius, &[&curve], Some(r));
+                Corner { curve, sizes: vec![size] }
+            }
+            (CornerCut::Fillet { .. }, None) => unreachable!("a fillet has a centre"),
+            (CornerCut::Chamfer { d, d2 }, _) => {
+                let curve = self.line(&tips[0], &tips[1], false);
+                let mut size = |k: usize, d| self.constrain(T::Distance, &[ends[k], &tips[k]], Some(d));
+                let sizes = vec![size(0, d), size(1, d2)];
+                Corner { curve, sizes }
+            }
+        })
+    }
+
     /// Writes the coordinates of `now` where they differ from those of `before`.
     fn write(&mut self, before: &Sketch, now: &Sketch) {
         for (old, new) in before.entities.iter().zip(&now.entities) {
@@ -372,14 +446,18 @@ impl<'a> SketchDraft<'a> {
         }
     }
 
-    /// Solves from the coordinates it has now and writes the new ones, unless that fails.
-    pub fn solve(&mut self) -> Result<Sketch, Refused> {
+    fn read(&self) -> Result<Sketch, Refused> {
         let (sketch, problems) = read_structure(self.0);
-        let Some(sketch) = sketch else {
+        sketch.ok_or_else(|| {
             let id = self.0.get("id").and_then(Value::as_str).unwrap_or_default();
             let say = |p| Diagnostic::feature(ErrorCode::Invalid, id, format_args!("{p}."));
-            return Err(Refused::Invalid(problems.into_iter().map(say).collect()));
-        };
+            Refused::Invalid(problems.into_iter().map(say).collect())
+        })
+    }
+
+    /// Solves from the coordinates it has now and writes the new ones, unless that fails.
+    pub fn solve(&mut self) -> Result<Sketch, Refused> {
+        let sketch = self.read()?;
         let solved = solve(&sketch).map_err(|failure| refused(&sketch, failure))?;
         self.write(&sketch, &solved);
         Ok(solved)
@@ -424,6 +502,22 @@ impl Document {
             Some(problem) => Err(problem),
             None => edited.map_err(Refused::Invalid),
         }
+    }
+
+    /// Rounds or bevels the corner of two lines of the sketch at `feature`.
+    pub fn with_corner(
+        &self,
+        feature: usize,
+        lines: [&str; 2],
+        cut: CornerCut,
+    ) -> Result<(Self, Corner), CornerRefused> {
+        let mut made = None;
+        let edited = self.edited_features(|features| {
+            let object = features[feature].as_object_mut().expect("the document is valid");
+            made = Some(SketchDraft(object).cut_corner(lines, cut));
+        });
+        let corner = made.expect("the change was tried")?;
+        Ok((edited.map_err(|e| CornerRefused::Other(Refused::Invalid(e)))?, corner))
     }
 
     /// Takes the coordinates of a sketch that was solved elsewhere, after a drag.

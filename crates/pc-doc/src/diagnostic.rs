@@ -8,6 +8,10 @@ pub enum ErrorCode {
     Unsupported,
     /// A sketch has no usable closed outline.
     Profile,
+    /// A round or bevel names an edge that is not there any more.
+    BrokenRef,
+    /// A round or bevel does not fit.
+    Rim,
     EmptyResult,
     Kernel,
 }
@@ -18,6 +22,8 @@ impl ErrorCode {
             Self::Invalid => "E_INVALID",
             Self::Unsupported => "E_UNSUPPORTED",
             Self::Profile => "E_PROFILE",
+            Self::BrokenRef => "E_BROKEN_REF",
+            Self::Rim => "E_RIM",
             Self::EmptyResult => "E_EMPTY_RESULT",
             Self::Kernel => "E_KERNEL",
         }

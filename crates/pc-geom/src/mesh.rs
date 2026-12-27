@@ -17,6 +17,9 @@ pub enum Face {
     SideOfEdge(u32),
     /// The wall made by entity i of a padded sketch.
     SideOfEntity(u32),
+    /// What a round or bevel made of side i of its prism: the entity of a pad, the edge of an extrude as written, a
+    /// side of a box counted from y-, or 0 for a cylinder.
+    Rim(u32),
     /// The whole of a sphere.
     Surface,
 }

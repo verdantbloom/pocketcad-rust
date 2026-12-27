@@ -1,4 +1,4 @@
-//! Every shared fixture. Reads the folders `cad`, `cad-v2` and `cad-v2-solve` in `../fixtures` next to this
+//! Every shared fixture. Reads the folders `cad` and `cad-v2*` in `../fixtures` next to this
 //! repository, or next to `$POCKETCAD_FIXTURES`, which names the `cad` folder.
 
 use std::fs;
@@ -83,6 +83,16 @@ fn all_solver_fixtures_pass() {
     assert!(run("cad-v2-solve", ".json", |path| conformance::check_solve(&read(path))) >= 34);
 }
 
+#[test]
+fn all_rim_fixtures_pass() {
+    assert!(solids("cad-v2-rims") >= 40 + 51);
+}
+
+#[test]
+fn all_corner_fixtures_pass() {
+    assert!(run("cad-v2-corners", ".json", |path| conformance::check_corner(&read(path))) >= 34);
+}
+
 /// The checker itself must be able to fail.
 #[test]
 fn wrong_results_are_caught() {
@@ -115,5 +125,23 @@ fn wrong_solver_results_are_caught() {
         let wrong = case.replace(from, to);
         assert_ne!(wrong, case);
         assert!(conformance::check_solve(&wrong).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn wrong_corner_results_are_caught() {
+    let case = read(&folder("cad-v2-corners").join("fillet-keeps-equal.json"));
+    let case: serde_json::Value = serde_json::from_str(&case).expect("JSON");
+    conformance::check_corner(&case.to_string()).expect("a right case");
+    for (place, wrong) in [
+        ("/expected/sketch/entities/8/x", 25.001),
+        ("/expected/sketch/entities/1/x", 30.001),
+        ("/expected/sketch/constraints/11/value", 6.0),
+        ("/expected/dof", 1.0),
+        ("/then/0/expected/coordinates/m/x", 45.1),
+    ] {
+        let mut case = case.clone();
+        *case.pointer_mut(place).expect("something there") = wrong.into();
+        assert!(conformance::check_corner(&case.to_string()).is_err(), "{place}");
     }
 }

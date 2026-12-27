@@ -1,7 +1,7 @@
 //! Editing sketches through the document.
 
-use pc_doc::{BooleanOp, Document, ErrorCode, FeatureType, Refused};
-use pc_sketch::{ConstraintType as T, Drag, EntityKind, Plane, analyse};
+use pc_doc::{BooleanOp, CornerRefused, Cut, Document, Edges, ErrorCode, FeatureType, Place, Refused};
+use pc_sketch::{ConstraintType as T, CornerCut, CornerFault, Drag, EntityKind, Plane, analyse};
 use serde_json::{Value, json};
 
 /// A rectangle p1..p4 with l1..l4 from the origin outward, 40 by 20, fully constrained.
@@ -214,4 +214,101 @@ fn a_large_sketch_follows_a_drag() {
     println!("{:.2} ms for each step of a drag", start.elapsed().as_secs_f64() * 50.0);
     let [u, v] = drag.sketch().at(end);
     assert!((u - x).abs() < 1e-6 && (v - y - 20.0).abs() < 0.1, "{u} {v}");
+}
+
+const FILLET: CornerCut = CornerCut::Fillet { r: 5.0, segments: 8 };
+
+#[test]
+fn a_corner_is_rounded_and_its_size_changed() {
+    let (doc, i) = rectangle();
+    let (round, corner) = doc.with_corner(i, ["l1", "l2"], FILLET).expect("possible");
+    let sketch = |doc: &Document| doc.sketch(i).expect("a sketch").clone();
+    assert_eq!(analyse(&sketch(&round)).dof, 0);
+    assert_eq!(at(&round, i, "p2"), at(&doc, i, "p2"));
+    assert_eq!(corner.sizes.len(), 1);
+    // The next edit solves without moving anything.
+    let same = round.with_sketch(i, |_| {}).expect("solved");
+    assert_eq!(same, round);
+
+    let resize = |r: f64| round.with_sketch(i, |s| s.set(&corner.sizes[0], "value", json!(r)));
+    let k = sketch(&round).find_constraint(&corner.sizes[0]).expect("the radius");
+    let wide = resize(15.0).expect("solvable");
+    assert_eq!(sketch(&wide).overrun(&sketch(&round), k), None);
+    assert!(
+        (sketch(&wide).measure(T::Radius, &[sketch(&wide).find(&corner.curve).expect("the arc")]))
+            .is_some_and(|r| (r - 15.0).abs() < 1e-9)
+    );
+    // l2 is 20 long. The solver finds an answer for 25, with the line turned around.
+    let over = resize(25.0).expect("solvable");
+    let line = sketch(&over).overrun(&sketch(&round), k).expect("found out");
+    assert_eq!(sketch(&over).entities[line].id, "l2");
+}
+
+#[test]
+fn a_corner_that_cannot_be_cut_changes_nothing() {
+    let (doc, i) = rectangle();
+    let refused = |lines, cut| doc.with_corner(i, lines, cut).expect_err("refused");
+    let fault = CornerRefused::Fault;
+    assert_eq!(refused(["l1", "l3"], FILLET), fault(CornerFault::Corner));
+    assert_eq!(refused(["l1", "none"], FILLET), fault(CornerFault::Corner));
+    assert_eq!(refused(["l1", "l2"], CornerCut::Chamfer { d: 2.0, d2: 20.0 }), fault(CornerFault::Size));
+}
+
+const BEVEL: Cut = Cut::Bevel { d: 1.0, d2: 1.0 };
+
+fn requires(doc: &Document) -> Value {
+    let doc = json(doc);
+    json!([doc["version"], doc.get("requires")])
+}
+
+#[test]
+fn every_edit_lists_exactly_the_capabilities_needed() {
+    let plain = Document::default();
+    let bevelled = plain.with_rim(0, Place::Top, BEVEL, &Edges::All).expect("valid");
+    assert_eq!(requires(&bevelled), json!([2, ["rims"]]));
+    let drawn = bevelled.with_new_sketch(Plane::XY, 0.0).expect("valid");
+    assert_eq!(requires(&drawn), json!([2, ["rims", "sketch"]]));
+    let again = drawn.with_sketch(2, |s| {
+        s.circle("origin", 5.0, 32, false);
+    });
+    let again = again.expect("solvable");
+    assert_eq!(requires(&again), json!([2, ["rims", "sketch"]]));
+    assert_eq!(requires(&again.with_name("other").expect("valid")), json!([2, ["rims", "sketch"]]));
+    assert_eq!(requires(&again.without(1).expect("valid")), json!([2, ["sketch"]]));
+    assert_eq!(requires(&again.without(2).expect("valid")), json!([2, ["rims"]]));
+    assert_eq!(bevelled.without(1).expect("valid"), plain);
+
+    // The order of a file is kept, and what it does not need goes.
+    let mut file = json(&again);
+    file["requires"] = json!(["sketch", "rims"]);
+    assert_eq!(requires(&Document::parse(&file.to_string()).expect("valid")), json!([2, ["sketch", "rims"]]));
+    let mut file = json(&bevelled);
+    file["requires"] = json!(["sketch", "rims"]);
+    assert_eq!(requires(&Document::parse(&file.to_string()).expect("valid")), json!([2, ["rims"]]));
+}
+
+#[test]
+fn a_rim_goes_on_the_pad_of_a_pocket() {
+    let (doc, i) = rectangle();
+    let root = doc.root().to_owned();
+    let cut = doc.with_pad(i, [1.0, 5.0], Some((&root, BooleanOp::Subtract))).expect("valid");
+    let last = cut.features().len() - 1;
+    let round = Cut::Round { r: 1.0, segments: 4 };
+    let one = cut.with_rim(last - 1, Place::Mouth, round, &Edges::Loops(vec!["l1".into()])).expect("valid");
+    let two = one.with_rim(last, Place::Bottom, BEVEL, &Edges::All).expect("valid");
+    let end = last + 2;
+    assert_eq!((two.root(), two.pocket(end)), (cut.root(), Some(last - 1)));
+    assert_eq!(two.chain(end - 1), Some((last - 1, vec![last, last + 1])));
+    assert_eq!(two.features()[end].shape.inputs()[1], two.features()[end - 1].id);
+    // Without either of the two it is still the same pocket, and the pocket goes with all of them.
+    assert_eq!(two.without(end - 1).expect("valid"), one);
+    assert_eq!(two.without(end - 2).expect("valid").pocket(end - 1), Some(last - 1));
+    assert_eq!(two.without(end).expect("valid"), doc);
+
+    let sides = Edges::Sides(vec!["l2".into(), "l3".into()]);
+    let other = one.with_edges(last, &sides).expect("valid");
+    assert_eq!(json(&other)["features"][last]["sides"], json!(["l2", "l3"]));
+    assert_eq!(json(&other)["features"][last].get("loops"), None);
+    let wrong = one.with_rim(last, Place::Top, BEVEL, &Edges::All).expect_err("mouth and top");
+    assert!(wrong[0].message.contains("does not go with"), "{wrong:?}");
 }

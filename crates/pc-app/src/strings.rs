@@ -112,6 +112,8 @@ pub fn feature_type(kind: FeatureType) -> &'static str {
         FeatureType::Intersect => "Intersect",
         FeatureType::Sketch => "Sketch",
         FeatureType::Pad => "Pad",
+        FeatureType::Round => "Round",
+        FeatureType::Bevel => "Bevel",
     }
 }
 

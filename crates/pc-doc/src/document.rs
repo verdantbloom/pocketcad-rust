@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use crate::validate::{SKETCH, validate};
-use crate::{BooleanOp, Diagnostic, Feature, FeatureType, Shape};
+use crate::feature::{RIMS, SKETCH};
+use crate::validate::validate;
+use crate::{BooleanOp, Cut, Diagnostic, Edges, Feature, FeatureType, Place, Shape};
 
 /// A valid document. It keeps the JSON it was read from, so unknown fields and the order of
 /// fields survive a save. Every edit gives a new, checked document or says why it cannot.
@@ -74,17 +75,30 @@ impl Document {
         self.features.iter().filter(|f| f.shape.inputs().contains(id)).map(|f| f.id.as_str()).collect()
     }
 
-    /// The pad that the subtract at `index` cuts with, when the two are what this app shows as one pocket: the pad
-    /// stands right before the subtract, and nothing else uses it.
+    /// The prism under the feature at `index`, and the rounds and bevels on it up to that feature, in order. None
+    /// when the feature is no prism.
+    pub fn chain(&self, index: usize) -> Option<(usize, Vec<usize>)> {
+        let mut rims = vec![];
+        let mut at = index;
+        while let Shape::Rim(rim) = &self.features.get(at)?.shape {
+            rims.insert(0, at);
+            at = self.position(&rim.input)?;
+        }
+        self.features[at].shape.is_prism().then_some((at, rims))
+    }
+
+    /// The pad that the subtract at `index` cuts with, when they are what this app shows as one pocket: the pad and
+    /// the rounds and bevels on it stand right before the subtract, and nothing else uses any of them.
     pub fn pocket(&self, index: usize) -> Option<usize> {
         let Shape::Boolean { op: BooleanOp::Subtract, inputs } = &self.features.get(index)?.shape else {
             return None;
         };
-        let pad = index.checked_sub(1)?;
-        let tool = &self.features[pad];
-        let is_pad = matches!(tool.shape, Shape::Pad { .. });
-        let cuts = matches!(&inputs[..], [_, cut] if *cut == tool.id);
-        (is_pad && cuts && self.users(pad).len() == 1 && self.root != tool.id).then_some(pad)
+        let tip = index.checked_sub(1)?;
+        let (pad, rims) = self.chain(tip)?;
+        let is_pad = matches!(self.features[pad].shape, Shape::Pad { .. });
+        let cuts = matches!(&inputs[..], [_, cut] if *cut == self.features[tip].id);
+        let alone = |i: usize| self.users(i).len() == 1 && self.root != self.features[i].id;
+        (is_pad && cuts && pad + rims.len() == tip && (pad..index).all(alone)).then_some(pad)
     }
 
     pub(crate) fn free_id(&self, name: &str) -> String {
@@ -157,6 +171,43 @@ impl Document {
         })
     }
 
+    /// Puts a round or bevel on the prism at `index`, right after it. Everything built on the prism is now built on
+    /// the new feature, so a boolean with it stays last.
+    pub fn with_rim(&self, index: usize, at: Place, cut: Cut, edges: &Edges) -> Edited {
+        let input = &self.features[index].id;
+        let (kind, mut fields) = match cut {
+            Cut::Round { r, segments } => {
+                (FeatureType::Round, json!({ "r": number_to_json(r), "segments": segments }))
+            }
+            Cut::Bevel { d, d2 } if d == d2 => (FeatureType::Bevel, json!({ "d": number_to_json(d) })),
+            Cut::Bevel { d, d2 } => {
+                (FeatureType::Bevel, json!({ "d": number_to_json(d), "d2": number_to_json(d2) }))
+            }
+        };
+        let id = self.free_id(kind.as_str());
+        let mut new = json!({ "id": id, "type": kind.as_str(), "input": input, "at": at.as_str() });
+        let object = new.as_object_mut().expect("written as an object");
+        object.append(fields.as_object_mut().expect("written as an object"));
+        write_edges(object, edges);
+        self.edited(|d| {
+            let features = d["features"].as_array_mut().expect("features is a list");
+            for f in features.iter_mut() {
+                rename_input(f, input, &id);
+            }
+            features.insert(index + 1, new);
+            if self.root == *input {
+                d.insert("root".into(), id.into());
+            }
+        })
+    }
+
+    /// Lets the round or bevel at `index` take other edges.
+    pub fn with_edges(&self, index: usize, edges: &Edges) -> Edited {
+        self.edited_features(|f| {
+            write_edges(f[index].as_object_mut().expect("a feature is an object"), edges)
+        })
+    }
+
     fn last_two_unused(&self) -> Vec<&str> {
         let used: HashSet<&String> = self.features.iter().flat_map(|f| f.shape.inputs()).collect();
         let free: Vec<&str> = self
@@ -170,15 +221,21 @@ impl Document {
     }
 
     /// Whether the feature at `index` can go: nothing is built on it, and another solid is left to be the result.
-    /// For a pocket that means both of its features.
+    /// For a pocket that means all its features. A round or bevel can go from under others.
     pub fn can_remove(&self, index: usize) -> bool {
+        if let Shape::Rim(rim) = &self.features[index].shape {
+            // A boolean of the prism with and without it would be left with the same input twice.
+            let both = [&self.features[index].id, &rim.input];
+            return !self.features.iter().any(|f| both.iter().all(|id| f.shape.inputs().contains(id)));
+        }
         let first = self.pocket(index).unwrap_or(index);
         let left = |(i, f): (usize, &Feature)| !(first..=index).contains(&i) && f.shape.is_solid();
         self.users(index).is_empty() && self.features.iter().enumerate().any(left)
     }
 
     /// Removes the feature at `index`, and the pad of a pocket with it. When it was the result, what it was built
-    /// on takes its place, or else the nearest solid. Changes nothing when it cannot go.
+    /// on takes its place, or else the nearest solid. What is built on a round or bevel is then built on its input.
+    /// Changes nothing when it cannot go.
     pub fn without(&self, index: usize) -> Edited {
         if !self.can_remove(index) {
             return Ok(self.clone());
@@ -189,7 +246,13 @@ impl Document {
         let input = gone.shape.inputs().iter().filter_map(|id| self.position(id)).find(solid);
         let next = input.or_else(|| (0..first).rev().chain(index + 1..self.features.len()).find(solid));
         self.edited(|d| {
-            d["features"].as_array_mut().expect("features is a list").drain(first..=index);
+            let features = d["features"].as_array_mut().expect("features is a list");
+            if let Shape::Rim(rim) = &gone.shape {
+                for f in features.iter_mut() {
+                    rename_input(f, &gone.id, &rim.input);
+                }
+            }
+            features.drain(first..=index);
             if let (true, Some(next)) = (gone.id == self.root, next) {
                 d.insert("root".into(), self.features[next].id.clone().into());
             }
@@ -197,43 +260,68 @@ impl Document {
     }
 }
 
+/// Lets a feature that is built on `from` be built on `to` instead. Unknown fields stay as they are.
+fn rename_input(feature: &mut Value, from: &str, to: &str) {
+    let fields = match feature["type"].as_str().and_then(FeatureType::from_name) {
+        Some(FeatureType::Transform | FeatureType::Round | FeatureType::Bevel) => "input",
+        Some(FeatureType::Union | FeatureType::Subtract | FeatureType::Intersect) => "inputs",
+        _ => return,
+    };
+    match &mut feature[fields] {
+        Value::Array(list) => list.iter_mut().filter(|v| **v == *from).for_each(|v| *v = to.into()),
+        input if *input == *from => *input = to.into(),
+        _ => {}
+    }
+}
+
+fn write_edges(feature: &mut Map<String, Value>, edges: &Edges) {
+    let (field, other) = match edges {
+        Edges::Sides(_) => ("sides", "loops"),
+        _ => ("loops", "sides"),
+    };
+    feature.shift_remove(other);
+    if edges.names().is_empty() {
+        feature.shift_remove(field);
+    } else {
+        feature.insert(field.into(), edges.names().into());
+    }
+}
+
 fn is_second(version: Option<&Value>) -> bool {
     version.and_then(Value::as_f64) == Some(2.0)
 }
 
-/// Makes the version the lowest that can hold the document, and `requires` what it needs. Fields that mean
+/// Makes the version the lowest that can hold the document, and `requires` exactly what it needs. Fields that mean
 /// something only in version 2 keep a version 2 document there.
 fn settle_version(json: &mut Value) {
     let Some(document) = json.as_object_mut() else {
         return;
     };
-    let features = document.get("features").and_then(Value::as_array);
-    let has = |test: &dyn Fn(&Value) -> bool| features.is_some_and(|list| list.iter().any(test));
-    let sketches = has(&|f| matches!(f["type"].as_str(), Some("sketch" | "pad")));
-    let labels = has(&|f| f.get("label").is_some());
-    if !is_second(document.get("version")) {
-        if sketches {
-            document.insert("version".into(), 2.into());
-            // In version 1 this name meant nothing.
-            document.insert("requires".into(), json!([SKETCH]));
+    let features = document.get("features").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let kinds = features.iter().filter_map(|f| FeatureType::from_name(f["type"].as_str()?));
+    let needed: HashSet<&str> = kinds.filter_map(FeatureType::capability).collect();
+    let labels = features.iter().any(|f| f.get("label").is_some());
+    let second = is_second(document.get("version"));
+    if needed.is_empty() {
+        if second && !labels && !document.contains_key("ext") && !document.contains_key("params") {
+            document.shift_remove("requires");
+            document.insert("version".into(), 1.into());
+        } else if second && document.get("requires").and_then(Value::as_array).is_some_and(|l| !l.is_empty())
+        {
+            document.insert("requires".into(), json!([]));
         }
         return;
     }
-    let listed = document.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
-    if sketches {
-        if !listed.iter().any(|name| name == SKETCH) {
-            let names: Vec<Value> = listed.into_iter().chain([SKETCH.into()]).collect();
-            document.insert("requires".into(), names.into());
+    // In version 1 this name meant nothing.
+    let listed = if second { document.get("requires").and_then(Value::as_array).cloned() } else { None };
+    let mut names: Vec<Value> = Vec::new();
+    for name in listed.into_iter().flatten().chain([SKETCH.into(), RIMS.into()]) {
+        if name.as_str().is_some_and(|n| needed.contains(n)) && !names.contains(&name) {
+            names.push(name);
         }
-    } else if labels || document.contains_key("ext") || document.contains_key("params") {
-        // Without sketches nothing this app can read needs a capability.
-        if !listed.is_empty() {
-            document.insert("requires".into(), json!([]));
-        }
-    } else {
-        document.shift_remove("requires");
-        document.insert("version".into(), 1.into());
     }
+    document.insert("version".into(), 2.into());
+    document.insert("requires".into(), names.into());
 }
 
 /// Whole numbers are written without ".0", the way people write them.

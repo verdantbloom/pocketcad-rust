@@ -388,6 +388,7 @@ impl<P: Platform> App<P> {
                 self.pad_rows(ui, self.selected);
                 self.edit_sketch_button(ui, sketch);
             }
+            Shape::Rim(_) => {}
         }
         ui.add_space(8.0);
         if self.doc.root() == feature.id {

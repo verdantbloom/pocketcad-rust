@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use pc_doc::{Diagnostic, Document, ErrorCode, Feature, Shape};
+use pc_doc::{Diagnostic, Document, ErrorCode, Feature, Rim, Shape};
 use pc_geom::{Aabb, Affine, Mesh, primitives};
 use pc_kernel::Kernel;
-use pc_sketch::{EntityKind, Sketch, profile};
+use pc_sketch::{EntityKind, Sketch};
+
+use crate::rims::{Prism, rims_key};
 
 /// A closed solid that is not empty.
 #[derive(Clone, Debug)]
@@ -50,7 +52,7 @@ impl<K: Kernel> Evaluator<K> {
         let mut used = HashMap::new();
         let mut out = Evaluation::default();
         for f in doc.features().iter().filter(|f| needed.contains(f.id.as_str()) && f.shape.is_solid()) {
-            let solids = if let Shape::Pad { .. } = f.shape { &[] } else { f.shape.inputs() };
+            let solids = solid_inputs(&f.shape);
             let inputs: Option<Vec<_>> = solids.iter().map(|id| done.get(id.as_str()).cloned()).collect();
             let Some(inputs) = inputs else {
                 out.blocked.push(f.id.clone());
@@ -60,7 +62,15 @@ impl<K: Kernel> Evaluator<K> {
                 Ok(entry) => {
                     done.insert(&f.id, entry);
                 }
-                Err(problem) => out.problems.push(problem),
+                Err(problem) => {
+                    // A round or bevel also reports what is wrong with the steps under it.
+                    if problem.feature.as_ref() != Some(&f.id) {
+                        out.blocked.push(f.id.clone());
+                    }
+                    if !out.problems.contains(&problem) {
+                        out.problems.push(problem);
+                    }
+                }
             }
         }
         self.cache = used;
@@ -104,47 +114,40 @@ impl<K: Kernel> Evaluator<K> {
         if let (Shape::Boolean { .. }, [only]) = (&f.shape, inputs) {
             return Ok(only.clone());
         }
-        let sketch = match &f.shape {
-            Shape::Pad { sketch, .. } => doc.position(sketch).and_then(|i| Some((sketch, doc.sketch(i)?))),
+        // A prism with rims is built in one go, whatever steps it was made in.
+        let chain = match f.shape {
+            Shape::Pad { .. } | Shape::Rim(_) => doc.position(&f.id).and_then(|i| doc.chain(i)),
             _ => None,
         };
-        let key = match sketch {
-            Some((_, sketch)) => pad_key(&f.shape, sketch),
-            None => cache_key(&f.shape, inputs.iter().map(|e| e.id)),
+        let chain = chain.map(|(prism, rims)| (prism, rims_of(doc, &rims)));
+        let key = match &chain {
+            Some((prism, rims)) => chain_key(doc, *prism, rims),
+            None => Some(cache_key(&f.shape, inputs.iter().map(|e| e.id))),
         };
-        let entry = match used.get(&key).or_else(|| self.cache.get(&key)) {
+        let known = key.as_ref().and_then(|key| used.get(key).or_else(|| self.cache.get(key)));
+        let entry = match known {
             Some(entry) => entry.clone(),
             None => {
-                let solid = match (&f.shape, sketch) {
-                    (Shape::Pad { h, h2, .. }, Some((id, sketch))) => {
-                        self.pad(&f.id, id, sketch, sketch.offset - h2, sketch.offset + h)?
-                    }
-                    _ => self.build(&f.shape, inputs).map_err(|e| kernel_problem(&f.id, &e))?,
+                let solid = match &chain {
+                    Some((prism, rims)) => self.prism(&Prism::new(doc, *prism)?, &f.id, rims)?,
+                    None => self.build(&f.shape, inputs).map_err(|e| kernel_problem(&f.id, &e))?,
                 };
                 self.next_id += 1;
                 Entry { id: self.next_id, solid }
             }
         };
-        used.insert(key, entry.clone());
+        used.extend(key.map(|key| (key, entry.clone())));
         Ok(entry)
     }
 
-    fn pad(
-        &self,
-        id: &str,
-        sketch_id: &str,
-        sketch: &Sketch,
-        low: f64,
-        high: f64,
-    ) -> Result<K::Solid, Diagnostic> {
-        let regions = profile(sketch).map_err(|e| {
-            let message = format_args!("sketch \"{sketch_id}\" cannot be padded: {}.", e.message);
-            Diagnostic::feature(ErrorCode::Profile, id, message)
-        })?;
-        primitives::pad(&regions, low, high, |p, w| sketch.plane.place(p, w))
-            .ok_or_else(|| "the outline could not be split into triangles".into())
-            .and_then(|mesh| self.kernel.import(&mesh))
-            .map_err(|e| kernel_problem(id, &e))
+    fn prism(&self, prism: &Prism<'_>, id: &str, rims: &[(&str, &Rim)]) -> Result<K::Solid, Diagnostic> {
+        let mesh = if rims.is_empty() {
+            primitives::pad(&prism.regions, prism.low, prism.high, |p, w| prism.place(p, w))
+                .ok_or_else(|| kernel_problem(id, "the outline could not be split into triangles"))?
+        } else {
+            prism.solid(rims)?
+        };
+        self.kernel.import(&mesh).map_err(|e| kernel_problem(id, &e))
     }
 
     fn build(&self, shape: &Shape, inputs: &[Entry<K::Solid>]) -> Result<K::Solid, String> {
@@ -162,10 +165,36 @@ impl<K: Kernel> Evaluator<K> {
             Shape::Cylinder { r, h, segments } => primitives::cylinder(*r, *h, *segments),
             Shape::Sphere { r, segments } => Some(primitives::sphere(*r, *segments)),
             Shape::Extrude { points, h } => primitives::extrude(points, *h),
-            Shape::Sketch(_) | Shape::Pad { .. } => unreachable!("handled before"),
+            Shape::Sketch(_) | Shape::Pad { .. } | Shape::Rim(_) => unreachable!("handled before"),
         };
         self.kernel.import(&mesh.ok_or("the outline could not be split into triangles")?)
     }
+}
+
+/// The features whose solids one is built from. A round or bevel starts from the outline of its prism instead.
+fn solid_inputs(shape: &Shape) -> &[String] {
+    match shape {
+        Shape::Transform { .. } | Shape::Boolean { .. } => shape.inputs(),
+        _ => &[],
+    }
+}
+
+fn rims_of<'a>(doc: &'a Document, rims: &[usize]) -> Vec<(&'a str, &'a Rim)> {
+    let rim = |&i: &usize| match &doc.features()[i] {
+        Feature { id, shape: Shape::Rim(rim) } => Some((id.as_str(), rim)),
+        _ => None,
+    };
+    rims.iter().filter_map(rim).collect()
+}
+
+fn chain_key(doc: &Document, prism: usize, rims: &[(&str, &Rim)]) -> Option<String> {
+    let shape = &doc.features()[prism].shape;
+    let sketch = match shape {
+        Shape::Pad { sketch, .. } => doc.position(sketch).and_then(|i| doc.sketch(i)),
+        _ => None,
+    };
+    let base = sketch.map_or_else(|| cache_key(shape, std::iter::empty()), |sketch| pad_key(shape, sketch));
+    Some(base + &rims_key(sketch, rims)?)
 }
 
 /// The constraints of a sketch, its construction curves and the names in it do not matter to a pad, but the order
@@ -198,7 +227,7 @@ fn reachable(doc: &Document) -> HashSet<&str> {
     // Inputs always come earlier, so one pass from the end finds everything.
     for f in doc.features().iter().rev() {
         if needed.contains(f.id.as_str()) {
-            needed.extend(f.shape.inputs().iter().map(String::as_str));
+            needed.extend(solid_inputs(&f.shape).iter().map(String::as_str));
         }
     }
     needed

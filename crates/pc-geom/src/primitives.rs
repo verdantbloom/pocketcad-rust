@@ -79,26 +79,52 @@ pub fn extrude(points: &[Vec2], h: f64) -> Option<Mesh> {
 /// Flat regions raised from height `low` to `high`. `place` puts a point of the plane at a height into space, in a
 /// right-handed frame. Side walls are named by what made their edge. None when rounding defeats the caps.
 pub fn pad(regions: &[Region], low: f64, high: f64, place: impl Fn(Vec2, f64) -> Vec3) -> Option<Mesh> {
+    let sides: Vec<u32> = regions.iter().flat_map(Region::rings).flat_map(|r| &r.sides).copied().collect();
+    let levels = [(low, regions.to_vec()), (high, regions.to_vec())];
+    stack(&levels, [Face::Bottom, Face::Top], |_, edge| Face::SideOfEntity(sides[edge]), place)
+}
+
+/// A solid from its sections at rising heights. All sections have the same loops with the same numbers of points,
+/// and an edge has the same direction in each, so that every wall between two sections is flat. `wall` names the
+/// wall above section i on an edge, counted through all loops. Only the first and the last section are split into
+/// triangles, each by itself: the triangles of one may overlap in the other. None when rounding defeats that.
+pub fn stack(
+    levels: &[(f64, Vec<Region>)],
+    [bottom, top]: [Face; 2],
+    wall: impl Fn(usize, usize) -> Face,
+    place: impl Fn(Vec2, f64) -> Vec3,
+) -> Option<Mesh> {
     let mut b = Builder::default();
-    for region in regions {
-        let (points, cap) = triangulate_region(region)?;
-        let n = points.len() as u32;
-        let base = b.0.positions.len() as u32;
-        for w in [low, high] {
-            for &p in &points {
-                b.vertex(place(p, w));
-            }
+    for (w, regions) in levels {
+        for &p in regions.iter().flat_map(Region::rings).flat_map(|r| &r.points) {
+            b.vertex(place(p, *w));
         }
-        b.facet(Face::Bottom, cap.iter().map(|&[i, j, k]| [base + k, base + j, base + i]));
-        b.facet(Face::Top, cap.iter().map(|t| t.map(|v| base + v + n)));
-        let mut first = base;
-        for ring in [&region.outer].into_iter().chain(&region.holes) {
-            let count = ring.points.len() as u32;
-            for (i, &side) in (0..count).zip(&ring.sides) {
-                let (i, j) = (first + i, first + (i + 1) % count);
-                b.quad(Face::SideOfEntity(side), [i, j, j + n, i + n]);
+    }
+    let (first, last) = (levels.first()?, levels.last()?);
+    let count = (b.0.positions.len() / levels.len()) as u32;
+    let above = count * (levels.len() as u32 - 1);
+    for ((_, regions), up) in [(first, false), (last, true)] {
+        let mut start = 0;
+        for region in regions {
+            let (points, cap) = triangulate_region(region)?;
+            if up {
+                b.facet(top, cap.iter().map(|t| t.map(|v| above + start + v)));
+            } else {
+                b.facet(bottom, cap.iter().map(|&[i, j, k]| [start + k, start + j, start + i]));
             }
-            first += count;
+            start += points.len() as u32;
+        }
+    }
+    for level in 0..levels.len() - 1 {
+        let base = count * level as u32;
+        let mut start = 0;
+        for ring in first.1.iter().flat_map(Region::rings) {
+            let n = ring.points.len() as u32;
+            for k in 0..n {
+                let (i, j) = (base + start + k, base + start + (k + 1) % n);
+                b.quad(wall(level, (start + k) as usize), [i, j, j + count, i + count]);
+            }
+            start += n;
         }
     }
     Some(b.0)

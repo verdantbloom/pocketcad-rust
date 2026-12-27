@@ -103,6 +103,52 @@ fn scene(parts: &[(Value, [f64; 3], [f64; 3])]) -> Vec<Value> {
     features
 }
 
+fn second(features: &Value, root: &str) -> Document {
+    let text = json!({
+        "format": "pocketcad", "version": 2, "requires": ["rims"], "features": features, "root": root
+    });
+    Document::parse(&text.to_string()).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+#[test]
+fn the_step_at_fault_is_named() {
+    let rim = |id: &str, input: &str, at: &str, d: f64| json!({ "id": id, "type": "bevel", "input": input, "at": at, "d": d });
+    let block = json!({ "id": "box", "type": "box", "x": 20, "y": 20, "z": 10 });
+    let mut evaluator = Evaluator::new(ManifoldKernel);
+    let mut faults = |a: Value, b: Value| {
+        let result = evaluator.evaluate(&second(&json!([block, a, b]), "b"));
+        let problems = result.problems.into_iter().map(|p| (p.code, p.feature.expect("a feature")));
+        (problems.collect::<Vec<_>>(), result.blocked)
+    };
+    let (rim_fault, lost) = (ErrorCode::Rim, ErrorCode::BrokenRef);
+    // Each fits alone, but not both.
+    let (a, b) = (rim("a", "box", "top", 6.0), rim("b", "a", "bottom", 6.0));
+    assert_eq!(faults(a, b.clone()), (vec![(rim_fault, "b".into())], vec![]));
+    assert_eq!(faults(rim("a", "box", "top", 10.0), b), (vec![(rim_fault, "a".into())], vec!["b".into()]));
+    // Lost names come before sizes.
+    let mut wrong = rim("b", "a", "bottom", 1.0);
+    wrong["sides"] = json!(["z"]);
+    assert_eq!(faults(rim("a", "box", "top", 99.0), wrong), (vec![(lost, "b".into())], vec![]));
+}
+
+#[test]
+fn an_edit_of_a_rim_is_seen() {
+    let mut evaluator = Evaluator::new(ManifoldKernel);
+    let mut volume = |sides: Value, d: f64| {
+        let features = json!([
+            { "id": "box", "type": "box", "x": 30, "y": 20, "z": 10 },
+            { "id": "b", "type": "bevel", "input": "box", "at": "top", "d": d, "sides": sides }
+        ]);
+        evaluator.evaluate(&second(&features, "b")).solid.expect("a solid").volume
+    };
+    for (sides, d, taken) in
+        [(json!(["x+"]), 1.0, 10.0), (json!(["y+"]), 1.0, 15.0), (json!(["y+"]), 2.0, 60.0)]
+    {
+        let got = volume(sides, d);
+        assert!((got - (6000.0 - taken)).abs() < 1e-9, "{got}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
 

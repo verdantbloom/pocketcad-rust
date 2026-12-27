@@ -135,7 +135,8 @@ pub fn profile(sketch: &Sketch) -> Result<Vec<Region>, ProfileError> {
     if loops.is_empty() {
         return fault("there is no closed outline in it".into(), vec![]);
     }
-    if let Some((a, b)) = contact(&loops) {
+    if let Some((a, b)) = contact(&loops.iter().collect::<Vec<_>>()) {
+        let (a, b) = (a as usize, b as usize);
         let message = if a == b {
             format!("the outline crosses or touches itself at \"{}\"", id(a))
         } else {
@@ -146,8 +147,8 @@ pub fn profile(sketch: &Sketch) -> Result<Vec<Region>, ProfileError> {
     Ok(nest(loops))
 }
 
-/// Two entities whose segments come too close together, or one that has a segment that is too short.
-fn contact(loops: &[Loop]) -> Option<(usize, usize)> {
+/// The names of two sides whose segments come too close together, or of one with a segment that is too short.
+pub fn contact(loops: &[&Loop]) -> Option<(u32, u32)> {
     struct Edge {
         ring: usize,
         index: usize,
@@ -162,7 +163,7 @@ fn contact(loops: &[Loop]) -> Option<(usize, usize)> {
             let b = l.points[(index + 1) % l.points.len()];
             // Written so that NaN fails.
             if !(distance(a, b) > SAME) {
-                return Some((l.sides[index] as usize, l.sides[index] as usize));
+                return Some((l.sides[index], l.sides[index]));
             }
             edges.push(Edge { ring, index, a, b, low: a[0].min(b[0]), high: a[0].max(b[0]) });
         }
@@ -186,7 +187,7 @@ fn contact(loops: &[Loop]) -> Option<(usize, usize)> {
                 segment_distance(e.a, e.b, f.a, f.b)
             };
             if !(gap > SAME) {
-                return Some((loops[e.ring].sides[e.index] as usize, loops[f.ring].sides[f.index] as usize));
+                return Some((loops[e.ring].sides[e.index], loops[f.ring].sides[f.index]));
             }
         }
     }

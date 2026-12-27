@@ -133,6 +133,13 @@ pub struct Region {
     pub holes: Vec<Loop>,
 }
 
+impl Region {
+    /// The outer loop, then the holes.
+    pub fn rings(&self) -> impl Iterator<Item = &Loop> {
+        [&self.outer].into_iter().chain(&self.holes)
+    }
+}
+
 /// Is p inside the ring? Not to be asked for points on it.
 pub fn contains(ring: &[Vec2], p: Vec2) -> bool {
     let mut inside = false;

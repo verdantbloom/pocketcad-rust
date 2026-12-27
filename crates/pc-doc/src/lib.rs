@@ -8,7 +8,7 @@ mod validate;
 
 pub use diagnostic::{Diagnostic, ErrorCode};
 pub use document::{Document, number_to_json};
-pub use feature::{Feature, FeatureType, Shape};
+pub use feature::{Cut, Edges, Feature, FeatureType, Place, Rim, Shape};
 pub use pc_geom::BooleanOp;
-pub use sketch::{Refused, SketchDraft, read_sketch};
+pub use sketch::{Corner, CornerRefused, Refused, SketchDraft, read_sketch};
 pub use validate::{MAX_SEGMENTS, MIN_SEGMENTS};

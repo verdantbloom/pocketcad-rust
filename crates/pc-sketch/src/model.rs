@@ -308,6 +308,34 @@ impl Sketch {
         out
     }
 
+    /// A line that a new size of a rounded or bevelled corner has turned around, compared with the sketch `before`.
+    /// The solver is content with that, as a line stands for one without ends, but the size was too large for it.
+    pub fn overrun(&self, before: &Self, constraint: usize) -> Option<usize> {
+        use ConstraintType as T;
+        let k = &self.constraints[constraint];
+        let points = match (k.kind?, &k.refs[..]) {
+            (T::Radius | T::Diameter, [arc]) => self.entities[*arc].kind.ends()?,
+            (T::Distance, &[p, q]) => [p, q],
+            _ => return None,
+        };
+        // Of the lines that end in one of these points, those that such a corner cuts short.
+        let cut = |l: usize| {
+            self.constraints.iter().any(|k| match (k.kind, &k.refs[..]) {
+                (Some(T::Tangent), &[line, _, p]) => line == l && points.contains(&p),
+                (Some(T::PointOn), &[p, line]) => line == l && points.contains(&p),
+                _ => false,
+            })
+        };
+        (0..self.entities.len().min(before.entities.len())).find(|&l| {
+            let EntityKind::Line { a, b } = self.entities[l].kind else {
+                return false;
+            };
+            let along = |s: &Self| [s.at(b)[0] - s.at(a)[0], s.at(b)[1] - s.at(a)[1]];
+            let (u, v) = (along(before), along(self));
+            (points.contains(&a) || points.contains(&b)) && cut(l) && u[0] * v[0] + u[1] * v[1] <= 0.0
+        })
+    }
+
     /// Puts the refs of a selection into the order `kind` takes them in, keeping the order of refs of the same sort.
     /// Adds the shared end point that `tangent` needs, and takes the ends of a line for a length. None when the
     /// selection does not fit.

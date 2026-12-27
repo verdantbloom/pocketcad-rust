@@ -2,5 +2,7 @@
 
 pub mod conformance;
 mod evaluator;
+mod rims;
 
 pub use evaluator::{Evaluation, Evaluator, Solid};
+pub use rims::Prism;

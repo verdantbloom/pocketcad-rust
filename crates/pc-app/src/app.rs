@@ -282,9 +282,6 @@ impl<P: Platform> App<P> {
 
     pub(crate) fn set(&mut self, doc: Document) {
         if doc == self.doc {
-            return;
-        }
-        if doc == self.doc {
             // No step to undo, but a drag or a message may have to end.
             self.refresh_editor();
             return;
