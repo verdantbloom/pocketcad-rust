@@ -15,6 +15,8 @@ pub enum Face {
     Side,
     /// The wall on edge i of an extruded polygon.
     SideOfEdge(u32),
+    /// The wall made by entity i of a padded sketch.
+    SideOfEntity(u32),
     /// The whole of a sphere.
     Surface,
 }
@@ -97,6 +99,14 @@ impl Mesh {
             six += dot(a, cross(b, c));
         }
         six / 6.0
+    }
+
+    pub fn area(&self) -> f64 {
+        let double = |&t: &[u32; 3]| {
+            let [a, b, c] = self.corners(t);
+            length(cross(sub(b, a), sub(c, a)))
+        };
+        self.triangles.iter().map(double).sum::<f64>() / 2.0
     }
 
     /// Bounds of the vertices that triangles use; none for an empty mesh.

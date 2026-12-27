@@ -3,20 +3,30 @@ use std::collections::HashSet;
 use pc_geom::{Vec2, Vec3, polygon};
 use serde_json::{Map, Value};
 
+use crate::sketch::read_sketch;
 use crate::{BooleanOp, Diagnostic, ErrorCode, Feature, FeatureType, Shape};
 
 pub const MIN_SEGMENTS: u32 = 3;
 pub const MAX_SEGMENTS: u32 = 1024;
 
-type Object = Map<String, Value>;
+pub(crate) type Object = Map<String, Value>;
 
 /// Short text for a bad value, safe to put in a message.
-fn show(value: Option<&Value>) -> String {
+pub(crate) fn show(value: Option<&Value>) -> String {
     let Some(value) = value else {
         return "missing".into();
     };
     let text = value.to_string();
     if text.chars().count() > 40 { text.chars().take(37).chain("...".chars()).collect() } else { text }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Version {
+    One,
+    /// With or without "sketch" in `requires`.
+    Two {
+        sketch: bool,
+    },
 }
 
 /// Reads the fields of one feature and collects every problem on the way.
@@ -25,6 +35,9 @@ struct Fields<'a> {
     object: &'a Object,
     /// Ids of the features before this one.
     earlier: &'a HashSet<&'a str>,
+    /// Those of them that are sketches.
+    sketches: &'a HashSet<&'a str>,
+    version: Version,
     all: &'a HashSet<&'a str>,
     problems: Vec<String>,
 }
@@ -52,6 +65,16 @@ impl Fields<'_> {
             return Some(n);
         }
         self.problem(format!("\"{field}\" must be greater than 0, not {n}"));
+        None
+    }
+
+    /// A height of a pad: 0 or more.
+    fn height(&mut self, field: &str, value: Option<&Value>) -> Option<f64> {
+        let n = self.number(&format!("\"{field}\""), value)?;
+        if n >= 0.0 {
+            return Some(n);
+        }
+        self.problem(format!("\"{field}\" must not be negative, it is {n}"));
         None
     }
 
@@ -100,7 +123,8 @@ impl Fields<'_> {
         }
     }
 
-    fn input(&mut self, field: &str, value: Option<&Value>) -> Option<String> {
+    /// The id of an earlier feature: a sketch when `sketch` is set, otherwise a solid.
+    fn input(&mut self, field: &str, value: Option<&Value>, sketch: bool) -> Option<String> {
         let Some(Value::String(input)) = value else {
             self.problem(match value {
                 None => format!("\"{field}\" is missing"),
@@ -109,7 +133,12 @@ impl Fields<'_> {
             return None;
         };
         if self.earlier.contains(input.as_str()) {
-            return Some(input.clone());
+            if self.sketches.contains(input.as_str()) == sketch {
+                return Some(input.clone());
+            }
+            let (is, needed) = if sketch { ("not a sketch", "sketch") } else { ("a sketch", "solid") };
+            self.problem(format!("input {} is {is}; a {needed} is needed", show(value)));
+            return None;
         }
         let input_text = show(value);
         self.problem(if self.id == Some(input) {
@@ -136,7 +165,7 @@ impl Fields<'_> {
             if list[..i].contains(value) {
                 self.problem(format!("input {} is listed more than once", show(Some(value))));
             } else {
-                inputs.extend(self.input("inputs", Some(value)));
+                inputs.extend(self.input("inputs", Some(value), false));
             }
         }
         (inputs.len() == list.len()).then_some(inputs)
@@ -144,7 +173,12 @@ impl Fields<'_> {
 
     fn shape(&mut self) -> Option<Shape> {
         let name = self.object.get("type");
-        let Some(kind) = name.and_then(Value::as_str).and_then(FeatureType::from_name) else {
+        let known = name.and_then(Value::as_str).and_then(FeatureType::from_name);
+        let new = matches!(known, Some(FeatureType::Sketch | FeatureType::Pad));
+        if new && self.version == (Version::Two { sketch: false }) {
+            self.problem(format!("{} needs \"sketch\" in \"requires\" of the document", show(name)));
+        }
+        let Some(kind) = known.filter(|_| !new || self.version != Version::One) else {
             self.problem(match name {
                 None => "\"type\" is missing".into(),
                 Some(_) => format!("unknown feature type {}", show(name)),
@@ -170,9 +204,24 @@ impl Fields<'_> {
                 Shape::Extrude { points: points?, h: h? }
             }
             FeatureType::Transform => {
-                let input = self.input("input", self.object.get("input"));
+                let input = self.input("input", self.object.get("input"), false);
                 let (translate, rotate) = (self.vec3("translate"), self.vec3("rotate"));
                 Shape::Transform { input: input?, translate: translate?, rotate: rotate? }
+            }
+            FeatureType::Sketch => {
+                let (sketch, problems) = read_sketch(self.object);
+                self.problems.extend(problems);
+                Shape::Sketch(sketch?)
+            }
+            FeatureType::Pad => {
+                let sketch = self.input("sketch", self.object.get("sketch"), true);
+                let h = self.height("h", self.object.get("h"));
+                let h2 = self.object.get("h2").map_or(Some(0.0), |v| self.height("h2", Some(v)));
+                if h == Some(0.0) && h2 == Some(0.0) {
+                    self.problem("\"h\" and \"h2\" are both 0, so the pad has no height".into());
+                    return None;
+                }
+                Shape::Pad { sketch: sketch?, h: h?, h2: h2? }
             }
             FeatureType::Union => Shape::Boolean { op: BooleanOp::Union, inputs: self.inputs()? },
             FeatureType::Subtract => Shape::Boolean { op: BooleanOp::Subtract, inputs: self.inputs()? },
@@ -181,11 +230,30 @@ impl Fields<'_> {
     }
 }
 
-fn is_id(id: &str) -> bool {
+pub(crate) fn is_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-/// The features and the root id of a version 1 document, or every problem found.
+/// The one capability of version 2 this app has.
+pub(crate) const SKETCH: &str = "sketch";
+
+/// The names in `requires`. A missing capability is reported before anything else in the file is judged.
+fn required(document: &Object) -> Result<Vec<&str>, Diagnostic> {
+    let Some(value) = document.get("requires") else {
+        return Ok(vec![]);
+    };
+    let names: Option<Vec<&str>> = value.as_array().and_then(|list| list.iter().map(Value::as_str).collect());
+    let names = names.ok_or_else(|| Diagnostic::document("\"requires\" must be a list of names."))?;
+    let missing: Vec<String> =
+        names.iter().filter(|n| **n != SKETCH).map(|n| show(Some(&Value::from(*n)))).collect();
+    if missing.is_empty() {
+        return Ok(names);
+    }
+    let message = format!("This file needs {}, which this app does not have.", missing.join(", "));
+    Err(Diagnostic { code: ErrorCode::Unsupported, feature: None, message })
+}
+
+/// The features and the root id of a document, or every problem found.
 pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diagnostic>> {
     let stop = |message: String| Err(vec![Diagnostic::document(message)]);
     let Some(document) = value.as_object() else {
@@ -198,13 +266,19 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
             show(format)
         ));
     }
-    let version = document.get("version");
-    if version.and_then(Value::as_f64) != Some(1.0) {
-        return stop(format!(
-            "Unsupported \"version\" {}: this app reads version 1 documents.",
-            show(version)
-        ));
-    }
+    let version = match document.get("version").and_then(Value::as_f64) {
+        Some(1.0) => Version::One,
+        Some(2.0) => match required(document) {
+            Ok(names) => Version::Two { sketch: names.contains(&SKETCH) },
+            Err(problem) => return Err(vec![problem]),
+        },
+        _ => {
+            return stop(format!(
+                "Unsupported \"version\" {}: this app reads versions 1 and 2.",
+                show(document.get("version"))
+            ));
+        }
+    };
     let Some(list) = document.get("features").and_then(Value::as_array) else {
         return stop("\"features\" must be a list.".into());
     };
@@ -214,7 +288,7 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
         out.push(Diagnostic::document("\"name\" must be text."));
     }
     let all: HashSet<&str> = list.iter().filter_map(|f| f.get("id")?.as_str()).collect();
-    let mut earlier = HashSet::new();
+    let (mut earlier, mut sketches) = (HashSet::new(), HashSet::new());
     let mut features = Vec::with_capacity(list.len());
     for (index, value) in list.iter().enumerate() {
         let Some(object) = value.as_object() else {
@@ -222,7 +296,15 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
             continue;
         };
         let id = object.get("id").and_then(Value::as_str);
-        let mut fields = Fields { id, object, earlier: &earlier, all: &all, problems: Vec::new() };
+        let mut fields = Fields {
+            id,
+            object,
+            earlier: &earlier,
+            sketches: &sketches,
+            version,
+            all: &all,
+            problems: Vec::new(),
+        };
         if !id.is_some_and(is_id) {
             let shown = show(object.get("id"));
             fields.problem(format!(
@@ -242,10 +324,19 @@ pub(crate) fn validate(value: &Value) -> Result<(Vec<Feature>, String), Vec<Diag
             features.push(Feature { id: id.into(), shape });
         }
         earlier.extend(id);
+        if object.get("type").and_then(Value::as_str) == Some(SKETCH) {
+            sketches.extend(id);
+        }
     }
 
     let root = document.get("root");
     match root.and_then(Value::as_str) {
+        Some(id) if sketches.contains(id) => {
+            out.push(Diagnostic::document(format!(
+                "\"root\" names {}, which is a sketch; it must name a solid.",
+                show(root)
+            )));
+        }
         Some(id) if earlier.contains(id) => {
             if out.is_empty() {
                 return Ok((features, id.into()));

@@ -106,12 +106,122 @@ pub fn check_simple(points: &[Vec2]) -> Result<(), String> {
     Ok(())
 }
 
+/// A closed ring of points. `sides[i]` names what made the edge from point i to the next.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loop {
+    pub points: Vec<Vec2>,
+    pub sides: Vec<u32>,
+}
+
+impl Loop {
+    /// The same loop run the other way when `turn` is set.
+    pub fn turned(mut self, turn: bool) -> Self {
+        if turn {
+            self.points.reverse();
+            // Edge i of the new ring joins the old points n-1-i and n-2-i, so it is the old edge n-2-i.
+            self.sides.reverse();
+            self.sides.rotate_left(1);
+        }
+        self
+    }
+}
+
+/// A flat area: inside a counter-clockwise loop and outside clockwise ones. The loops do not touch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Region {
+    pub outer: Loop,
+    pub holes: Vec<Loop>,
+}
+
+/// Is p inside the ring? Not to be asked for points on it.
+pub fn contains(ring: &[Vec2], p: Vec2) -> bool {
+    let mut inside = false;
+    for (i, a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Shortest distance between the segments ab and cd, either of which may be a point.
+pub fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    let side = |a: Vec2, b: Vec2, p: Vec2| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    if side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0 {
+        return 0.0;
+    }
+    let point = |p: Vec2, a: Vec2, b: Vec2| {
+        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+        let square = x * x + y * y;
+        let along = ((p[0] - a[0]) * x + (p[1] - a[1]) * y) / square;
+        let t = if square > 0.0 { along.clamp(0.0, 1.0) } else { 0.0 };
+        (p[0] - a[0] - t * x).hypot(p[1] - a[1] - t * y)
+    };
+    point(a, c, d).min(point(b, c, d)).min(point(c, a, b)).min(point(d, a, b))
+}
+
+/// Splits an area with holes into triangles, by first joining each hole to the outline with a cut. The triangles
+/// name points of all loops in one row: the outer loop, then the holes. None when rounding defeats it.
+pub fn triangulate_region(region: &Region) -> Option<(Vec<Vec2>, Vec<[u32; 3]>)> {
+    let mut points = region.outer.points.clone();
+    let mut ring: Vec<usize> = (0..points.len()).collect();
+    let mut holes: Vec<Vec<usize>> = Vec::new();
+    for hole in &region.holes {
+        let first = points.len();
+        points.extend(&hole.points);
+        // Start each hole at its rightmost point.
+        let mut own: Vec<usize> = (first..points.len()).collect();
+        let right = (0..own.len()).max_by(|&i, &j| points[own[i]][0].total_cmp(&points[own[j]][0]))?;
+        own.rotate_left(right);
+        holes.push(own);
+    }
+    // From right to left, so that everything to the right of the next hole is joined already.
+    holes.sort_by(|a, b| points[b[0]][0].total_cmp(&points[a[0]][0]));
+    for h in 0..holes.len() {
+        let from = holes[h][0];
+        let p = points[from];
+        let mut near: Vec<usize> = (0..ring.len()).collect();
+        let away = |i: usize| (points[ring[i]][0] - p[0]).hypot(points[ring[i]][1] - p[1]);
+        near.sort_by(|&i, &j| away(i).total_cmp(&away(j)));
+        let blocked = |to: usize, ring: &[usize]| {
+            (0..ring.len()).any(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                a != to
+                    && b != to
+                    && a != from
+                    && b != from
+                    && segments_meet(p, points[to], points[a], points[b])
+            })
+        };
+        let place = near.into_iter().find(|&i| {
+            let to = ring[i];
+            let (before, after) = (ring[(i + ring.len() - 1) % ring.len()], ring[(i + 1) % ring.len()]);
+            let (o, a, b) = (points[to], points[before], points[after]);
+            // The cut must leave the outline on its inner side, and not run along it.
+            let (left_in, left_out) = (turn(a, o, p), turn(o, b, p));
+            let inner =
+                if turn(a, o, b) > 0 { left_in > 0 && left_out > 0 } else { left_in > 0 || left_out > 0 };
+            inner && !blocked(to, &ring) && !holes[h..].iter().any(|other| blocked(to, other))
+        })?;
+        let to = ring[place];
+        let cut = holes[h].iter().copied().chain([from, to]);
+        ring.splice(place + 1..place + 1, cut.collect::<Vec<_>>());
+    }
+    let triangles = cut_ears(&points, ring)?;
+    Some((points, triangles))
+}
+
 /// Splits a simple counter-clockwise polygon into triangles by cutting off ears. Points in the middle of
 /// a straight side stay in the result (leaving them out would open the solid), and no triangle has zero
 /// area. None when rounding defeats it.
 pub fn triangulate(points: &[Vec2]) -> Option<Vec<[u32; 3]>> {
-    let mut ring: Vec<usize> = (0..points.len()).collect();
-    let mut out = Vec::with_capacity(points.len().saturating_sub(2));
+    cut_ears(points, (0..points.len()).collect())
+}
+
+/// A ring may pass through a point more than once, where a cut joins a hole to it.
+fn cut_ears(points: &[Vec2], mut ring: Vec<usize>) -> Option<Vec<[u32; 3]>> {
+    let mut out = Vec::with_capacity(ring.len().saturating_sub(2));
     let (mut i, mut misses) = (0, 0);
     while ring.len() > 3 {
         let n = ring.len();
@@ -183,6 +293,56 @@ mod tests {
         let t = triangulate(&p).expect("triangles");
         assert_eq!(t.len(), p.len() - 2);
         assert!((area_of(&p, &t) - signed_area(&p)).abs() < 1e-9);
+    }
+
+    fn circle(x: f64, y: f64, r: f64, n: u32) -> Loop {
+        let at = |k: u32| (std::f64::consts::TAU * f64::from(k) / f64::from(n)).sin_cos();
+        let points = (0..n).map(|k| [x + r * at(k).1, y + r * at(k).0]).collect();
+        Loop { points, sides: (0..n).collect() }
+    }
+
+    #[test]
+    fn plates_with_many_holes_are_split() {
+        // A square grid puts many holes at the same x and y, the hard case for cuts.
+        for (count, n) in [(1, 3), (1, 64), (3, 5), (5, 8), (6, 32)] {
+            let size = 10.0 * f64::from(count);
+            let outer = Loop {
+                points: vec![[0.0, 0.0], [size, 0.0], [size, size], [0.0, size]],
+                sides: vec![0, 1, 2, 3],
+            };
+            let holes: Vec<Loop> = (0..count * count)
+                .map(|i| {
+                    let (x, y) = (f64::from(i % count), f64::from(i / count));
+                    circle(10.0 * x + 5.0, 10.0 * y + 5.0, 4.0, n).turned(true)
+                })
+                .collect();
+            let area = size * size + holes.iter().map(|h| signed_area(&h.points)).sum::<f64>();
+            let corners = 4 + holes.len() * n as usize;
+            let (points, t) = triangulate_region(&Region { outer, holes }).expect("triangles");
+            assert_eq!(t.len(), corners - 2 + 2 * (count * count) as usize);
+            assert!((area_of(&points, &t) - area).abs() < 1e-9 * area);
+        }
+    }
+
+    #[test]
+    fn turning_a_loop_keeps_the_names_of_its_edges() {
+        let l = circle(0.0, 0.0, 5.0, 5);
+        let turned = l.clone().turned(true);
+        let edge = |l: &Loop, i: usize| [l.points[i], l.points[(i + 1) % 5]];
+        for i in 0..5 {
+            let mut old = edge(&l, turned.sides[i] as usize);
+            old.reverse();
+            assert_eq!(edge(&turned, i), old);
+        }
+    }
+
+    #[test]
+    fn distances_between_segments() {
+        let d = |a, b, c, d| segment_distance(a, b, c, d);
+        assert_eq!(d([0.0, 0.0], [2.0, 2.0], [0.0, 2.0], [2.0, 0.0]), 0.0);
+        assert_eq!(d([0.0, 0.0], [2.0, 0.0], [1.0, 3.0], [1.0, 1.0]), 1.0);
+        assert_eq!(d([0.0, 0.0], [2.0, 0.0], [5.0, 4.0], [9.0, 4.0]), 5.0);
+        assert_eq!(d([1.0, 1.0], [1.0, 1.0], [0.0, 0.0], [2.0, 0.0]), 1.0);
     }
 
     #[test]

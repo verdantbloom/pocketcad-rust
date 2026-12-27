@@ -59,7 +59,8 @@ fn files_that_are_not_documents_are_refused() {
         ("{}", r#""format" is missing"#),
         (r#"{"format":"pocketcad"}"#, r#"Unsupported "version" missing"#),
         (r#"{"format":"pocketcad","version":"1"}"#, r#"Unsupported "version" "1""#),
-        (r#"{"format":"pocketcad","version":2}"#, r#"Unsupported "version" 2"#),
+        (r#"{"format":"pocketcad","version":3}"#, r#"Unsupported "version" 3"#),
+        (r#"{"format":"pocketcad","version":2}"#, r#""features" must be a list"#),
         (r#"{"format":"pocketcad","version":1}"#, r#""features" must be a list"#),
         (r#"{"format":"pocketcad","version":1,"features":[]}"#, r#""root" is missing"#),
         (r#"{"format":"pocketcad","version":1,"features":[],"root":1e999}"#, "not valid JSON"),
@@ -103,7 +104,7 @@ fn a_bad_edit_is_refused_and_named() {
 #[test]
 fn steps_can_be_added_and_removed() {
     let mut doc = Document::default();
-    for kind in FeatureType::ALL {
+    for kind in FeatureType::BASIC {
         doc = doc.with_new(kind).expect("valid");
         let last = doc.features().last().expect("a feature");
         assert_eq!(last.shape.feature_type(), kind);

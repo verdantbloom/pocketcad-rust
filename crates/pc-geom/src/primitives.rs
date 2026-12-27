@@ -1,8 +1,8 @@
-//! The four primitives, built by the exact vertex rules of the shared format.
+//! The primitives and pads, built by the exact vertex rules of the shared format.
 
 use crate::angle::{cos_deg, sin_deg};
 use crate::mesh::{Face, Facet, Mesh};
-use crate::polygon::{signed_area, triangulate};
+use crate::polygon::{Region, signed_area, triangulate, triangulate_region};
 use crate::{Vec2, Vec3};
 
 #[derive(Default)]
@@ -74,6 +74,34 @@ pub fn extrude(points: &[Vec2], h: f64) -> Option<Mesh> {
     let ring: Vec<Vec2> = points.iter().rev().copied().collect();
     // Reversing the points also reverses the edges: edge i of the ring was edge n-2-i of the input.
     prism(&ring, h, |i| Face::SideOfEdge(((2 * n - 2 - i) % n) as u32))
+}
+
+/// Flat regions raised from height `low` to `high`. `place` puts a point of the plane at a height into space, in a
+/// right-handed frame. Side walls are named by what made their edge. None when rounding defeats the caps.
+pub fn pad(regions: &[Region], low: f64, high: f64, place: impl Fn(Vec2, f64) -> Vec3) -> Option<Mesh> {
+    let mut b = Builder::default();
+    for region in regions {
+        let (points, cap) = triangulate_region(region)?;
+        let n = points.len() as u32;
+        let base = b.0.positions.len() as u32;
+        for w in [low, high] {
+            for &p in &points {
+                b.vertex(place(p, w));
+            }
+        }
+        b.facet(Face::Bottom, cap.iter().map(|&[i, j, k]| [base + k, base + j, base + i]));
+        b.facet(Face::Top, cap.iter().map(|t| t.map(|v| base + v + n)));
+        let mut first = base;
+        for ring in [&region.outer].into_iter().chain(&region.holes) {
+            let count = ring.points.len() as u32;
+            for (i, &side) in (0..count).zip(&ring.sides) {
+                let (i, j) = (first + i, first + (i + 1) % count);
+                b.quad(Face::SideOfEntity(side), [i, j, j + n, i + n]);
+            }
+            first += count;
+        }
+    }
+    Some(b.0)
 }
 
 /// Regular prism on +Z; vertex k is at angle 360 * k / n.

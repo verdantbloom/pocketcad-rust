@@ -4,6 +4,10 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorCode {
     Invalid,
+    /// The file needs something this app does not have.
+    Unsupported,
+    /// A sketch has no usable closed outline.
+    Profile,
     EmptyResult,
     Kernel,
 }
@@ -12,6 +16,8 @@ impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Invalid => "E_INVALID",
+            Self::Unsupported => "E_UNSUPPORTED",
+            Self::Profile => "E_PROFILE",
             Self::EmptyResult => "E_EMPTY_RESULT",
             Self::Kernel => "E_KERNEL",
         }

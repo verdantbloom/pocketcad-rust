@@ -4,6 +4,7 @@ use std::sync::Arc;
 use pc_doc::{Diagnostic, Document, ErrorCode, Feature, Shape};
 use pc_geom::{Aabb, Affine, Mesh, primitives};
 use pc_kernel::Kernel;
+use pc_sketch::{EntityKind, Sketch, profile};
 
 /// A closed solid that is not empty.
 #[derive(Clone, Debug)]
@@ -48,18 +49,18 @@ impl<K: Kernel> Evaluator<K> {
         let mut done: HashMap<&str, Entry<K::Solid>> = HashMap::new();
         let mut used = HashMap::new();
         let mut out = Evaluation::default();
-        for f in doc.features().iter().filter(|f| needed.contains(f.id.as_str())) {
-            let inputs: Option<Vec<_>> =
-                f.shape.inputs().iter().map(|id| done.get(id.as_str()).cloned()).collect();
+        for f in doc.features().iter().filter(|f| needed.contains(f.id.as_str()) && f.shape.is_solid()) {
+            let solids = if let Shape::Pad { .. } = f.shape { &[] } else { f.shape.inputs() };
+            let inputs: Option<Vec<_>> = solids.iter().map(|id| done.get(id.as_str()).cloned()).collect();
             let Some(inputs) = inputs else {
                 out.blocked.push(f.id.clone());
                 continue;
             };
-            match self.feature(f, &inputs, &mut used) {
+            match self.feature(doc, f, &inputs, &mut used) {
                 Ok(entry) => {
                     done.insert(&f.id, entry);
                 }
-                Err(e) => out.problems.push(kernel_problem(&f.id, &e)),
+                Err(problem) => out.problems.push(problem),
             }
         }
         self.cache = used;
@@ -94,24 +95,56 @@ impl<K: Kernel> Evaluator<K> {
 
     fn feature(
         &mut self,
+        doc: &Document,
         f: &Feature,
         inputs: &[Entry<K::Solid>],
         used: &mut HashMap<String, Entry<K::Solid>>,
-    ) -> Result<Entry<K::Solid>, String> {
+    ) -> Result<Entry<K::Solid>, Diagnostic> {
         // A boolean with one input is that input.
         if let (Shape::Boolean { .. }, [only]) = (&f.shape, inputs) {
             return Ok(only.clone());
         }
-        let key = cache_key(&f.shape, inputs.iter().map(|e| e.id));
+        let sketch = match &f.shape {
+            Shape::Pad { sketch, .. } => doc.position(sketch).and_then(|i| Some((sketch, doc.sketch(i)?))),
+            _ => None,
+        };
+        let key = match sketch {
+            Some((_, sketch)) => pad_key(&f.shape, sketch),
+            None => cache_key(&f.shape, inputs.iter().map(|e| e.id)),
+        };
         let entry = match used.get(&key).or_else(|| self.cache.get(&key)) {
             Some(entry) => entry.clone(),
             None => {
+                let solid = match (&f.shape, sketch) {
+                    (Shape::Pad { h, h2, .. }, Some((id, sketch))) => {
+                        self.pad(&f.id, id, sketch, sketch.offset - h2, sketch.offset + h)?
+                    }
+                    _ => self.build(&f.shape, inputs).map_err(|e| kernel_problem(&f.id, &e))?,
+                };
                 self.next_id += 1;
-                Entry { id: self.next_id, solid: self.build(&f.shape, inputs)? }
+                Entry { id: self.next_id, solid }
             }
         };
         used.insert(key, entry.clone());
         Ok(entry)
+    }
+
+    fn pad(
+        &self,
+        id: &str,
+        sketch_id: &str,
+        sketch: &Sketch,
+        low: f64,
+        high: f64,
+    ) -> Result<K::Solid, Diagnostic> {
+        let regions = profile(sketch).map_err(|e| {
+            let message = format_args!("sketch \"{sketch_id}\" cannot be padded: {}.", e.message);
+            Diagnostic::feature(ErrorCode::Profile, id, message)
+        })?;
+        primitives::pad(&regions, low, high, |p, w| sketch.plane.place(p, w))
+            .ok_or_else(|| "the outline could not be split into triangles".into())
+            .and_then(|mesh| self.kernel.import(&mesh))
+            .map_err(|e| kernel_problem(id, &e))
     }
 
     fn build(&self, shape: &Shape, inputs: &[Entry<K::Solid>]) -> Result<K::Solid, String> {
@@ -129,9 +162,22 @@ impl<K: Kernel> Evaluator<K> {
             Shape::Cylinder { r, h, segments } => primitives::cylinder(*r, *h, *segments),
             Shape::Sphere { r, segments } => Some(primitives::sphere(*r, *segments)),
             Shape::Extrude { points, h } => primitives::extrude(points, *h),
+            Shape::Sketch(_) | Shape::Pad { .. } => unreachable!("handled before"),
         };
         self.kernel.import(&mesh.ok_or("the outline could not be split into triangles")?)
     }
+}
+
+/// The constraints of a sketch, its construction curves and the names in it do not matter to a pad, but the order
+/// of the entities does.
+fn pad_key(shape: &Shape, sketch: &Sketch) -> String {
+    let Shape::Pad { h, h2, .. } = shape else { unreachable!("only pads have a sketch") };
+    let mut key = format!("pad {h:?} {h2:?} {:?} {:?}", sketch.plane, sketch.offset);
+    for e in &sketch.entities {
+        let drawn = !e.construction || matches!(e.kind, EntityKind::Point { .. });
+        key += &if drawn { format!(" {:?}", e.kind) } else { " -".into() };
+    }
+    key
 }
 
 fn cache_key(shape: &Shape, inputs: impl Iterator<Item = u64>) -> String {

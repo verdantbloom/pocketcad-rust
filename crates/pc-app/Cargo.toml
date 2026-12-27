@@ -26,6 +26,7 @@ pc-eval.workspace = true
 pc-geom.workspace = true
 pc-io.workspace = true
 pc-kernel.workspace = true
+pc-sketch.workspace = true
 serde_json.workspace = true
 web-time.workspace = true
 

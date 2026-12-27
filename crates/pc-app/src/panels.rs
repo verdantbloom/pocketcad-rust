@@ -107,7 +107,7 @@ impl<P: Platform> App<P> {
             ui.separator();
             ui.label(format!("rebuilt in {:.1} ms", self.millis));
             ui.separator();
-            ui.label("file version 1");
+            ui.label(format!("file version {}", self.doc.version()));
         });
     }
 
@@ -163,7 +163,7 @@ impl<P: Platform> App<P> {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let menu = ui.menu_button(strings::ADD, |ui| {
-                for kind in FeatureType::ALL {
+                for kind in FeatureType::BASIC {
                     let response = ui.button(strings::feature_type(kind));
                     self.note(format!("add:{}", kind.as_str()), &response);
                     if response.clicked() {
@@ -223,7 +223,8 @@ impl<P: Platform> App<P> {
             (Shape::Box { size }, "y") => Some(size[1]),
             (Shape::Box { size }, "z") => Some(size[2]),
             (Shape::Cylinder { r, .. } | Shape::Sphere { r, .. }, "r") => Some(*r),
-            (Shape::Cylinder { h, .. } | Shape::Extrude { h, .. }, "h") => Some(*h),
+            (Shape::Cylinder { h, .. } | Shape::Extrude { h, .. } | Shape::Pad { h, .. }, "h") => Some(*h),
+            (Shape::Pad { h2, .. }, "h2") => Some(*h2),
             (Shape::Cylinder { segments, .. } | Shape::Sphere { segments, .. }, "segments") => {
                 Some(f64::from(*segments))
             }
@@ -284,6 +285,11 @@ impl<P: Platform> App<P> {
                 self.number_row(ui, "Z", &["rotate", "2"], "°");
             }
             Shape::Boolean { op, inputs } => self.boolean(ui, *op, inputs),
+            Shape::Sketch(_) => {}
+            Shape::Pad { .. } => {
+                self.number_row(ui, "Height", &["h"], "mm");
+                self.number_row(ui, "Depth", &["h2"], "mm");
+            }
         }
         ui.add_space(8.0);
         if self.doc.root() == feature.id {

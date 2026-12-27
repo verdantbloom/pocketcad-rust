@@ -16,6 +16,7 @@ pc-eval = { path = "crates/pc-eval" }
 pc-geom = { path = "crates/pc-geom" }
 pc-io = { path = "crates/pc-io" }
 pc-kernel = { path = "crates/pc-kernel" }
+pc-sketch = { path = "crates/pc-sketch" }
 
 # Exact pins: the kernel is young, and wasm-bindgen must match its command line tool.
 manifold-rust = { version = "=0.19.10", default-features = false }

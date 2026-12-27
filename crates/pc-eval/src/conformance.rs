@@ -1,8 +1,9 @@
 //! The pass rule of the shared format, used by the native test and by the browser test.
 
-use pc_doc::Document;
+use pc_doc::{Document, Refused, SketchDraft, read_sketch};
 use pc_geom::Vec3;
 use pc_kernel::Kernel;
+use pc_sketch::{EntityKind, SOLVED, Sketch, analyse};
 use serde_json::Value;
 
 use crate::{Evaluation, Evaluator};
@@ -42,6 +43,13 @@ pub fn check<K: Kernel>(evaluator: &mut Evaluator<K>, pcad: &str, expected: &str
     if !volume_ok {
         return Err(line);
     }
+    if let Some(area) = expected.get("area") {
+        let (got, want) = (solid.mesh.area(), area.as_f64().ok_or("the expected area is not a number")?);
+        let area_ok = (got - want).abs() <= 1e-3 * want;
+        if !area_ok {
+            return Err(format!("surface area {got}, expected {want}"));
+        }
+    }
     let tolerance = 1e-3 * pc_geom::Aabb { min, max }.diagonal();
     for (got, want) in [(solid.bounds.min, min), (solid.bounds.max, max)] {
         if !got.iter().zip(want).all(|(g, w)| (g - w).abs() <= tolerance) {
@@ -49,4 +57,93 @@ pub fn check<K: Kernel>(evaluator: &mut Evaluator<K>, pcad: &str, expected: &str
         }
     }
     Ok(line)
+}
+
+/// Runs one solver case, given the text of its file.
+pub fn check_solve(case: &str) -> Result<String, String> {
+    let case: Value = serde_json::from_str(case).map_err(|e| format!("unreadable case: {e}"))?;
+    let (edit, expected) = (&case["edit"], &case["expected"]);
+    let object = case["sketch"].as_object().ok_or("no sketch")?;
+    let read = |object| match read_sketch(object) {
+        (Some(sketch), _) => Ok(sketch),
+        (None, problems) => Err(problems.join(" | ")),
+    };
+    let stored = analyse(&read(object)?).worst;
+    if stored > SOLVED {
+        return Err(format!("the stored sketch is off by {stored}"));
+    }
+
+    let mut after = object.clone();
+    let mut draft = SketchDraft::new(&mut after);
+    if let Some(fields) = edit["set"].as_object() {
+        let id = edit["id"].as_str().ok_or("the edit names nothing")?;
+        for (field, value) in fields {
+            draft.set(id, field, value.clone());
+        }
+    } else if let Some(constraint) = edit.get("add") {
+        draft.push("constraints", constraint.clone());
+    }
+    let result = draft.solve();
+
+    let ids = |field: &str| -> Vec<String> {
+        let list = expected[field].as_array().into_iter().flatten();
+        let mut ids: Vec<String> = list.filter_map(Value::as_str).map(Into::into).collect();
+        ids.sort();
+        ids
+    };
+    if expected["status"] == "conflicting" {
+        return match result {
+            Err(Refused::Conflicting(mut got)) => {
+                got.sort();
+                let line = format!("conflicting {}", got.join(", "));
+                if got == ids("conflicting") { Ok(line) } else { Err(line) }
+            }
+            other => Err(format!("expected a conflict, got {other:?}")),
+        };
+    }
+
+    let solved = result.map_err(|e| format!("expected a solution, got {e:?}"))?;
+    // What was written must be what was solved, and must still be valid.
+    let written = read(&after)?;
+    if written != solved {
+        return Err("the coordinates written differ from the solved ones".into());
+    }
+    let found = analyse(&written);
+    let limit = expected["residual_limit"].as_f64().ok_or("no residual limit")?;
+    let within = found.worst <= limit;
+    if !within {
+        return Err(format!("a residual is {}", found.worst));
+    }
+    if Some(found.dof as u64) != expected["dof"].as_u64() {
+        return Err(format!("{} degrees of freedom, expected {}", found.dof, expected["dof"]));
+    }
+    let mut redundant: Vec<String> =
+        found.redundant.iter().map(|&k| written.constraints[k].id.clone()).collect();
+    redundant.sort();
+    if redundant != ids("redundant") {
+        return Err(format!("redundant {redundant:?}, expected {:?}", ids("redundant")));
+    }
+    let tolerance = if expected["unchanged"] == true { 0.0 } else { 1e-6 };
+    let mut listed = 0;
+    for (id, fields) in expected["coordinates"].as_object().ok_or("no coordinates")? {
+        for (field, want) in fields.as_object().ok_or("coordinates must be named")? {
+            let (got, want) = (coordinate(&written, id, field), want.as_f64());
+            let (got, want) = got.zip(want).ok_or_else(|| format!("no {field} of {id}"))?;
+            let near = (got - want).abs() <= tolerance;
+            if !near {
+                return Err(format!("{field} of {id} is {got}, expected {want}"));
+            }
+            listed += 1;
+        }
+    }
+    Ok(format!("{} degrees of freedom, {listed} coordinates, residual {:.1e}", found.dof, found.worst))
+}
+
+fn coordinate(sketch: &Sketch, id: &str, field: &str) -> Option<f64> {
+    match (&sketch.entities[sketch.find(id)?].kind, field) {
+        (EntityKind::Point { at }, "x") => Some(at[0]),
+        (EntityKind::Point { at }, "y") => Some(at[1]),
+        (EntityKind::Circle { r, .. }, "r") => Some(*r),
+        _ => None,
+    }
 }

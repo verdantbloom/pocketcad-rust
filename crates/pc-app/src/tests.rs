@@ -247,7 +247,7 @@ fn opening_asks_before_losing_changes() {
 #[test]
 fn every_kind_of_step_can_be_added_and_shown() {
     for (width, height) in [(1280.0, 800.0), (390.0, 1400.0)] {
-        for kind in pc_doc::FeatureType::ALL {
+        for kind in pc_doc::FeatureType::BASIC {
             let mut r = Robot::with_size(width, height);
             r.add("cylinder");
             r.add(kind.as_str());

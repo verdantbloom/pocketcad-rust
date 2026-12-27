@@ -1431,6 +1431,7 @@ dependencies = [
  "pc-geom",
  "pc-io",
  "pc-kernel",
+ "pc-sketch",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -1443,6 +1444,7 @@ name = "pc-doc"
 version = "0.1.0"
 dependencies = [
  "pc-geom",
+ "pc-sketch",
  "proptest",
  "serde_json",
 ]
@@ -1455,6 +1457,7 @@ dependencies = [
  "pc-geom",
  "pc-io",
  "pc-kernel",
+ "pc-sketch",
  "proptest",
  "serde_json",
 ]
@@ -1475,6 +1478,13 @@ name = "pc-kernel"
 version = "0.1.0"
 dependencies = [
  "manifold-rust",
+ "pc-geom",
+]
+
+[[package]]
+name = "pc-sketch"
+version = "0.1.0"
+dependencies = [
  "pc-geom",
 ]
 
