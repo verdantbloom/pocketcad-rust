@@ -21,6 +21,8 @@ pub struct Scene {
     pub light: [f32; 3],
     pub solid: Color32,
     pub edge: Color32,
+    /// Draws the lines over the solid, for a sketch.
+    pub lines_on_top: bool,
 }
 
 const SOLID_VERTEX: &str = "#version 300 es
@@ -217,6 +219,9 @@ impl Resources {
                 let [r, g, b, a] = scene.edge.to_normalized_gamma_f32();
                 gl.vertex_attrib_4_f32(1, r, g, b, a);
                 self.edges.draw(gl, glow::LINES);
+            }
+            if scene.lines_on_top {
+                gl.disable(glow::DEPTH_TEST);
             }
             start(self.line_program, &scene.lines_matrix);
             self.lines.draw(gl, glow::LINES);

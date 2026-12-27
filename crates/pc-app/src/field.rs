@@ -20,6 +20,22 @@ pub enum Target {
     Points {
         feature: usize,
     },
+    /// A number of an entity or constraint in a sketch.
+    Sketch {
+        feature: usize,
+        id: String,
+        field: &'static str,
+    },
+}
+
+impl Target {
+    pub fn is_number(&self) -> bool {
+        matches!(self, Self::Number { .. } | Self::Sketch { .. })
+    }
+
+    pub fn id(&self) -> Id {
+        Id::unique(self)
+    }
 }
 
 /// Text that is not in the document yet.
@@ -70,6 +86,15 @@ pub fn points_text(points: &[Vec2]) -> String {
     lines.join("\n")
 }
 
+fn wanted_field() -> Id {
+    Id::unique("wanted field")
+}
+
+/// Gives a field the focus as soon as it is shown.
+pub fn focus(ui: &Ui, target: &Target) {
+    ui.data_mut(|d| d.insert_temp(wanted_field(), target.id()));
+}
+
 /// Shows a field with its draft, or with `current` when there is none.
 pub fn show(
     ui: &mut Ui,
@@ -78,11 +103,11 @@ pub fn show(
     current: &str,
     width: f32,
 ) -> (Action, Response) {
-    let id = Id::unique(target);
+    let id = target.id();
     let draft = drafts.get(target);
     let mut text = draft.map_or_else(|| current.to_owned(), |d| d.text.clone());
     let has_problem = draft.is_some_and(|d| d.problem.is_some());
-    let is_number = matches!(target, Target::Number { .. });
+    let is_number = target.is_number();
 
     let mut action = Action::None;
     if is_number && ui.memory(|m| m.has_focus(id)) {
@@ -108,7 +133,13 @@ pub fn show(
     if response.changed() {
         drafts.insert(target.clone(), Draft { text: text.clone(), problem: None });
     }
-    if response.gained_focus() && is_number {
+    let wanted = ui.data_mut(|d| d.get_temp::<Id>(wanted_field())) == Some(id);
+    if wanted {
+        ui.data_mut(|d| d.remove::<Id>(wanted_field()));
+        response.request_focus();
+        response.scroll_to_me(None);
+    }
+    if (wanted || response.gained_focus()) && is_number {
         // Typing replaces the number.
         let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
         output.state.cursor.set_char_range(Some(all));
@@ -124,9 +155,11 @@ pub fn show(
     (action, response)
 }
 
-pub fn show_problem(ui: &mut Ui, drafts: &Drafts, target: &Target) {
+/// `hide` leaves out what the message quotes.
+pub fn show_problem(ui: &mut Ui, drafts: &Drafts, target: &Target, hide: bool) {
     if let Some(problem) = drafts.get(target).and_then(|d| d.problem.as_ref()) {
-        ui.colored_label(theme::error(ui.visuals()), problem);
+        let text = if hide { crate::app::without_quotes(problem) } else { problem.clone() };
+        ui.colored_label(theme::error(ui.visuals()), text);
     }
 }
 

@@ -33,6 +33,18 @@ pub struct Palette {
     pub axis_x: Color32,
     pub axis_y: Color32,
     pub axis_z: Color32,
+    pub sketch: SketchPalette,
+}
+
+pub struct SketchPalette {
+    /// What can still move.
+    pub free: Color32,
+    /// What cannot.
+    pub settled: Color32,
+    pub construction: Color32,
+    pub selected: Color32,
+    /// Sizes and the marks of other constraints.
+    pub mark: Color32,
 }
 
 pub fn palette(theme: Theme) -> Palette {
@@ -42,7 +54,14 @@ pub fn palette(theme: Theme) -> Palette {
         Theme::Light => (c(238, 241, 245), c(142, 174, 212), c(28, 36, 48), c(205, 211, 220)),
     };
     let (axis_x, axis_y, axis_z) = (c(214, 74, 74), c(82, 165, 82), c(76, 126, 224));
-    Palette { background, solid, edge, grid, axis_x, axis_y, axis_z }
+    let (free, settled, construction, selected, mark) = match theme {
+        Theme::Dark => {
+            (c(120, 180, 255), c(120, 220, 140), c(170, 160, 190), c(255, 190, 60), c(205, 210, 220))
+        }
+        Theme::Light => (c(20, 90, 200), c(10, 120, 50), c(120, 105, 145), c(200, 90, 0), c(60, 66, 78)),
+    };
+    let sketch = SketchPalette { free, settled, construction, selected, mark };
+    Palette { background, solid, edge, grid, axis_x, axis_y, axis_z, sketch }
 }
 
 pub fn error(visuals: &egui::Visuals) -> Color32 {

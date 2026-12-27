@@ -8,6 +8,8 @@ mod field;
 mod panels;
 mod platform;
 mod render;
+mod sketch_panel;
+mod sketcher;
 mod strings;
 #[cfg(test)]
 mod tests;

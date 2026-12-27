@@ -1,6 +1,11 @@
 //! Every text of the interface. Messages about documents come from the crates below.
 
-use pc_doc::FeatureType;
+use pc_doc::{FeatureType, Refused};
+use pc_sketch::{Constraint, ConstraintType, EntityKind, Plane, Sketch};
+
+use crate::app::messages;
+use crate::panels::show_number;
+use crate::sketcher::Tool;
 
 pub const NEW: &str = "New";
 pub const OPEN: &str = "Open";
@@ -17,7 +22,41 @@ pub const CLOSE: &str = "Close";
 pub const NAME: &str = "Name";
 pub const FEATURES: &str = "Features";
 pub const ADD: &str = "Add step";
-pub const DELETE_LAST: &str = "Delete last";
+pub const DELETE: &str = "Delete";
+pub const NOT_DELETED: &str = "Other steps are built on this one, or it is the only solid.";
+pub const UNDO: &str = "Undo";
+pub const REDO: &str = "Redo";
+pub const NEW_SKETCH: &str = "New sketch";
+pub const EDIT_SKETCH: &str = "Edit sketch";
+pub const FINISH: &str = "Finish sketch";
+pub const SKETCH: &str = "Sketch";
+pub const PLANE: &str = "Plane";
+pub const OFFSET: &str = "Offset";
+pub const CONSTRUCTION: &str = "Construction";
+pub const CONSTRUCTION_HELP: &str = "Construction curves guide the others and are not part of the solid.";
+pub const PAD: &str = "Pad";
+pub const PAD_HELP: &str = "Makes a solid of its own from the sketch. It becomes the result.";
+pub const PAD_JOIN: &str = "Pad onto result";
+pub const PAD_JOIN_HELP: &str = "Makes a solid from the sketch and joins it to the result.";
+pub const POCKET: &str = "Pocket";
+pub const POCKET_HELP: &str = "Cuts the shape of the sketch out of the result.";
+pub const THROUGH: &str = "Cut through all";
+pub const NO_PAD: &str = "This sketch cannot be padded yet";
+pub const CONSTRAINTS: &str = "Constraints";
+pub const ADD_CONSTRAINT: &str = "Add a constraint";
+pub const SELECTED: &str = "Selected";
+pub const MEASURE: &str = "only measure";
+pub const MEASURE_HELP: &str = "A size that is only measured does not hold anything.";
+pub const MEASURE_INSTEAD: &str = "Add it as a measured size";
+pub const FULLY: &str = "Fully constrained: 0 degrees of freedom.";
+pub const REDUNDANT: &str = "These say something that others say already. Any one of them can go:";
+pub const UNSOLVED: &str =
+    "The sizes stored in this sketch do not meet its constraints. The next change will move things.";
+pub const UNKNOWN: &str = "Unknown";
+pub const LOCKED: &str = "This sketch has a constraint of a kind this app does not know, so it can be looked at but not \
+    changed. Delete that constraint, marked Unknown in the list, to edit the sketch.";
+pub const TOO_SMALL: &str =
+    "This size is 0 now. Use \"Same place\" or \"On curve\" instead, or move the parts apart first.";
 pub const RESULT: &str = "result";
 pub const SET_ROOT: &str = "Show as result";
 pub const IS_ROOT: &str = "This step is the result: it is shown and exported.";
@@ -44,7 +83,7 @@ pub const ABOUT: &str = "pocketcad is free software under the 0BSD licence. File
     Lengths are in millimetres, angles in degrees, Z is up.";
 pub const LICENCES: &str = "Licences of the packages it includes";
 
-pub const HELP_ROWS: [(&str, &str); 7] = [
+pub const HELP_ROWS: [(&str, &str); 10] = [
     ("Turn", "drag"),
     ("Move", "right drag, or Shift + drag"),
     ("Zoom", "wheel, or pinch"),
@@ -52,6 +91,9 @@ pub const HELP_ROWS: [(&str, &str); 7] = [
     ("Views", "0 isometric, 1 to 6 the sides"),
     ("Step a number", "Up and Down in its field, Shift for 10"),
     ("Open, save", "Ctrl+O, Ctrl+S"),
+    ("Undo, redo", "Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y"),
+    ("In a sketch", "click to select, drag to move"),
+    ("Stop drawing", "Escape, or the Select tool"),
 ];
 
 pub fn feature_type(kind: FeatureType) -> &'static str {
@@ -79,4 +121,164 @@ pub fn not_a_number(text: &str) -> String {
 
 pub fn bad_point(line: usize) -> String {
     format!("Line {line} must be two numbers, such as 10, 5.")
+}
+
+pub fn plane(plane: Plane) -> &'static str {
+    match plane {
+        Plane::XY => "XY, from above",
+        Plane::XZ => "XZ, from the front",
+        Plane::YZ => "YZ, from the right",
+    }
+}
+
+/// Along the normal of a sketch, and against it.
+pub fn directions(plane: Plane) -> [&'static str; 2] {
+    match plane {
+        Plane::XY => ["Toward +Z", "Toward -Z"],
+        Plane::XZ => ["Toward -Y", "Toward +Y"],
+        Plane::YZ => ["Toward +X", "Toward -X"],
+    }
+}
+
+pub fn tool(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Select => "Select",
+        Tool::Line => "Line",
+        Tool::Rectangle => "Rectangle",
+        Tool::Circle => "Circle",
+        Tool::Arc => "Arc",
+        Tool::Point => "Point",
+    }
+}
+
+/// What to do next with a tool, after `placed` clicks.
+pub fn hint(tool: Tool, placed: usize) -> &'static str {
+    match (tool, placed) {
+        (Tool::Select, _) => "Click to select, empty space to clear. Drag to move.",
+        (Tool::Line, 0) => "Line: click the first point.",
+        (Tool::Line, _) => "Line: click the next point, or the last one again to stop.",
+        (Tool::Rectangle, 0) => "Rectangle: click one corner.",
+        (Tool::Rectangle, _) => "Rectangle: click the opposite corner.",
+        (Tool::Circle, 0) => "Circle: click the centre.",
+        (Tool::Circle, _) => "Circle: click how far it reaches.",
+        (Tool::Arc, 0) => "Arc: click the centre.",
+        (Tool::Arc, 1) => "Arc: click where it starts.",
+        (Tool::Arc, _) => "Arc: click where it ends.",
+        (Tool::Point, _) => "Point: click where it goes.",
+    }
+}
+
+pub fn freedom(dof: usize) -> String {
+    match dof {
+        0 => FULLY.into(),
+        1 => "1 degree of freedom: something can still move.".into(),
+        n => format!("{n} degrees of freedom: things can still move."),
+    }
+}
+
+pub fn constraint(kind: ConstraintType) -> &'static str {
+    use ConstraintType as T;
+    match kind {
+        T::Coincident => "Same place",
+        T::PointOn => "On curve",
+        T::Horizontal => "Horizontal",
+        T::Vertical => "Vertical",
+        T::Parallel => "Parallel",
+        T::Perpendicular => "Square",
+        T::Equal => "Equal size",
+        T::Tangent => "Tangent",
+        T::Symmetric => "Symmetric",
+        T::Midpoint => "Midpoint",
+        T::Fix => "Fixed",
+        T::Distance => "Distance",
+        T::DistanceX => "Distance X",
+        T::DistanceY => "Distance Y",
+        T::Radius => "Radius",
+        T::Diameter => "Diameter",
+        T::Angle => "Angle",
+    }
+}
+
+/// What to select for it.
+pub fn needs(kind: ConstraintType) -> &'static str {
+    use ConstraintType as T;
+    match kind {
+        T::Coincident => "Select two points.",
+        T::PointOn => "Select a point and a line, circle or arc.",
+        T::Horizontal | T::Vertical => "Select a line or two points.",
+        T::Parallel | T::Perpendicular => "Select two lines.",
+        T::Equal => "Select two lines, or two circles or arcs.",
+        T::Tangent => "Select a line and a circle or arc, or two circles or arcs.",
+        T::Symmetric => "Select two points, then a line or the point in the middle.",
+        T::Midpoint => "Select a point and a line.",
+        T::Fix => "Select a point.",
+        T::Distance => "Select a line, two points, or a point and a line.",
+        T::DistanceX | T::DistanceY => "Select a line or two points.",
+        T::Radius | T::Diameter => "Select a circle or arc.",
+        T::Angle => "Select two lines. It is measured counter-clockwise from the first.",
+    }
+}
+
+/// The mark in the drawing for a constraint that has no size.
+pub fn mark(kind: Option<ConstraintType>) -> &'static str {
+    use ConstraintType as T;
+    match kind {
+        None => "?",
+        Some(T::Coincident) => "•",
+        Some(T::PointOn) => "on",
+        Some(T::Horizontal) => "H",
+        Some(T::Vertical) => "V",
+        Some(T::Parallel) => "//",
+        Some(T::Perpendicular) => "⊥",
+        Some(T::Equal) => "=",
+        Some(T::Tangent) => "T",
+        Some(T::Symmetric) => "S",
+        Some(T::Midpoint) => "M",
+        Some(T::Fix) => "F",
+        Some(_) => "",
+    }
+}
+
+pub fn unit(kind: ConstraintType) -> &'static str {
+    if kind == ConstraintType::Angle { "°" } else { "mm" }
+}
+
+pub fn entity(kind: &EntityKind) -> &'static str {
+    match kind {
+        EntityKind::Point { .. } => "Point",
+        EntityKind::Line { .. } => "Line",
+        EntityKind::Circle { .. } => "Circle",
+        EntityKind::Arc { .. } => "Arc",
+    }
+}
+
+/// A constraint in words, with the names it holds in quotes.
+pub fn describe(sketch: &Sketch, k: &Constraint) -> String {
+    let Some(kind) = k.kind else {
+        return format!("{UNKNOWN} \"{}\"", k.id);
+    };
+    let refs: Vec<String> = k.refs.iter().map(|&r| format!("\"{}\"", sketch.entities[r].id)).collect();
+    let value = k.value.map_or_else(String::new, |v| format!(" = {} {}", show_number(v), unit(kind)));
+    format!("{} of {}{value}", constraint(kind), refs.join(" and "))
+}
+
+/// Why a change to a sketch was not made. `sketch` is the one before it.
+pub fn refused(sketch: &Sketch, why: &Refused) -> String {
+    match why {
+        Refused::Conflicting(ids) => {
+            let mut list: Vec<String> = sketch
+                .constraints
+                .iter()
+                .filter(|k| ids.contains(&k.id))
+                .map(|k| describe(sketch, k))
+                .collect();
+            if ids.iter().any(|id| sketch.find_constraint(id).is_none()) {
+                list.push("the new one".into());
+            }
+            format!("Nothing was changed: these cannot all be true at once: {}.", list.join("; "))
+        }
+        Refused::Collapsed => "Nothing was changed: a line or radius would have to shrink to nothing.".into(),
+        Refused::ReadOnly(_) => LOCKED.into(),
+        Refused::Invalid(problems) => messages(problems.clone()).join(" "),
+    }
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use egui::{CentralPanel, Key, Modifiers, Panel, Rect, ScrollArea, Ui};
-use pc_doc::{Diagnostic, Document};
+use pc_doc::{Diagnostic, Document, Refused};
 use pc_eval::{Evaluation, Evaluator};
 use pc_kernel::ManifoldKernel;
 use serde_json::{Value, json};
@@ -10,6 +10,7 @@ use web_time::Instant;
 
 use crate::display::DisplayMesh;
 use crate::field::{self, Drafts, Target};
+use crate::sketcher::Editor;
 use crate::viewport::Viewport;
 use crate::{Inbox, IncomingFile, Platform, strings, theme};
 
@@ -26,12 +27,25 @@ pub(crate) enum Dialog {
     Help,
 }
 
+/// A document to go back to, and the step that was selected in it.
+struct Moment {
+    doc: Document,
+    selected: usize,
+}
+
+/// Older changes than this many are forgotten.
+const HISTORY: usize = 300;
+
 /// The whole app. The document is replaced, never changed in place, so it is always valid.
 pub struct App<P> {
     pub(crate) platform: P,
     inbox: Inbox,
     pub(crate) doc: Document,
+    /// Whether it differs from what was opened or saved last.
     pub(crate) unsaved: bool,
+    saved: Document,
+    undo: Vec<Moment>,
+    redo: Vec<Moment>,
     /// Position of the feature shown in the properties.
     pub(crate) selected: usize,
     evaluator: Evaluator<ManifoldKernel>,
@@ -40,8 +54,10 @@ pub struct App<P> {
     pub(crate) millis: f64,
     pub(crate) drafts: Drafts,
     pub(crate) viewport: Viewport,
+    /// Present while a sketch is edited.
+    pub(crate) editor: Option<Editor>,
     pub(crate) dialog: Option<Dialog>,
-    /// Leaves the document name out, for the picture in a feedback report.
+    /// Leaves all names out, of the document and of everything in it, for the picture in a feedback report.
     pub names_hidden: bool,
     /// Where things were drawn in the last frame, for tests.
     pub(crate) places: BTreeMap<String, Rect>,
@@ -55,12 +71,16 @@ impl<P: Platform> App<P> {
             inbox,
             doc: Document::default(),
             unsaved: false,
+            saved: Document::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
             selected: 0,
             evaluator: Evaluator::new(ManifoldKernel),
             result: Evaluation::default(),
             millis: 0.0,
             drafts: Drafts::new(),
             viewport: Viewport::default(),
+            editor: None,
             dialog: None,
             names_hidden: false,
             places: BTreeMap::new(),
@@ -77,30 +97,47 @@ impl<P: Platform> App<P> {
         self.shortcuts(ui);
 
         Panel::top("tools").show(ui, |ui| self.toolbar(ui));
+        if self.editor.is_some() {
+            Panel::top("sketch tools").show(ui, |ui| self.sketch_tools(ui));
+        }
         Panel::bottom("status").show(ui, |ui| self.status(ui));
         if ui.available_width() < NARROW {
             let height = ui.available_height();
             Panel::bottom("sheet").exact_size(height * 0.45).show(ui, |ui| {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    self.feature_list(ui);
+                    self.left_side(ui);
                     ui.separator();
-                    self.properties(ui);
+                    self.right_side(ui);
                 });
             });
         } else {
             Panel::left("features").resizable(true).default_size(240.0).show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.feature_list(ui));
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.left_side(ui));
             });
             Panel::right("properties").resizable(true).default_size(260.0).show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.properties(ui));
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.right_side(ui));
             });
         }
         CentralPanel::no_frame().show(ui, |ui| {
-            let rect = self.viewport.show(ui);
+            let response = self.viewport.show(ui);
+            let rect = response.rect;
             self.places.insert("viewport".into(), rect);
-            self.problems(ui, rect);
+            if self.editor.is_some() {
+                self.canvas(ui, &response);
+                self.sketch_notes(ui, rect);
+            } else {
+                self.problems(ui, rect);
+            }
         });
         self.dialogs(ui);
+    }
+
+    fn left_side(&mut self, ui: &mut Ui) {
+        if self.editor.is_some() { self.constraint_buttons(ui) } else { self.feature_list(ui) }
+    }
+
+    fn right_side(&mut self, ui: &mut Ui) {
+        if self.editor.is_some() { self.sketch_properties(ui) } else { self.properties(ui) }
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
@@ -111,6 +148,57 @@ impl<P: Platform> App<P> {
         if pressed(Key::O) {
             self.platform.choose_file();
         }
+        // While text is being typed these keys belong to its field.
+        let typing = self.drafts.keys().any(|t| ui.memory(|m| m.has_focus(t.id())));
+        if !typing && self.dialog.is_none() {
+            let redo = Modifiers::COMMAND | Modifiers::SHIFT;
+            if ui.input_mut(|i| i.consume_key(redo, Key::Z) || i.consume_key(Modifiers::COMMAND, Key::Y)) {
+                self.redo();
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+                self.undo();
+            }
+        }
+    }
+
+    /// A name to show, or something in its place.
+    pub(crate) fn name(&self, name: &str) -> String {
+        if self.names_hidden { "…".into() } else { name.into() }
+    }
+
+    /// A message to show, which quotes the names in it.
+    pub(crate) fn words(&self, message: &str) -> String {
+        if self.names_hidden { without_quotes(message) } else { message.into() }
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub(crate) fn undo(&mut self) {
+        if let Some(moment) = self.undo.pop() {
+            let now = self.travel(moment);
+            self.redo.push(now);
+        }
+    }
+
+    pub(crate) fn redo(&mut self) {
+        if let Some(moment) = self.redo.pop() {
+            let now = self.travel(moment);
+            self.undo.push(now);
+        }
+    }
+
+    /// Goes to another moment and returns the present one.
+    fn travel(&mut self, to: Moment) -> Moment {
+        self.drafts.clear();
+        let now = Moment { doc: std::mem::replace(&mut self.doc, to.doc), selected: self.selected };
+        self.selected = to.selected.min(self.doc.features().len() - 1);
+        self.changed(&now.doc);
+        now
     }
 
     /// Takes a file that was picked or dropped. When it is refused, the open document stays.
@@ -140,36 +228,62 @@ impl<P: Platform> App<P> {
 
     pub(crate) fn open(&mut self, doc: Document) {
         self.selected = doc.position(doc.root()).unwrap_or(0);
+        self.saved = doc.clone();
         self.doc = doc;
         self.unsaved = false;
+        self.undo.clear();
+        self.redo.clear();
         self.drafts.clear();
+        self.editor = None;
+        self.viewport.leave_plane();
         self.viewport.fit = true;
         self.evaluate();
     }
 
     /// Takes the result of an edit. A refused edit changes nothing and is explained.
-    pub(crate) fn apply(&mut self, edited: Result<Document, Vec<Diagnostic>>) {
+    /// Returns whether it was taken.
+    pub(crate) fn apply(&mut self, edited: Result<Document, Vec<Diagnostic>>) -> bool {
         match edited {
-            Ok(doc) => self.set(doc),
+            Ok(doc) => {
+                self.set(doc);
+                true
+            }
             Err(problems) => {
                 let title = strings::REFUSED.into();
                 self.dialog = Some(Dialog::Notice { title, lines: messages(problems) });
+                false
             }
         }
     }
 
-    fn set(&mut self, doc: Document) {
+    pub(crate) fn set(&mut self, doc: Document) {
         if doc == self.doc {
             return;
         }
-        let same_shape = doc.features() == self.doc.features() && doc.root() == self.doc.root();
-        self.doc = doc;
-        self.unsaved = true;
-        if same_shape {
-            self.platform.keep_copy(&self.doc.to_text(), true);
+        if doc == self.doc {
+            // No step to undo, but a drag or a message may have to end.
+            self.refresh_editor();
+            return;
+        }
+        let before = std::mem::replace(&mut self.doc, doc);
+        self.changed(&before);
+        self.redo.clear();
+        self.undo.push(Moment { doc: before, selected: self.selected });
+        if self.undo.len() > HISTORY {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Follows a change of the document.
+    fn changed(&mut self, before: &Document) {
+        self.unsaved = self.doc != self.saved;
+        if self.doc.features() == before.features() && self.doc.root() == before.root() {
+            self.platform.keep_copy(&self.doc.to_text(), self.unsaved);
         } else {
             self.evaluate();
         }
+        self.refresh_editor();
+        self.show_outline();
     }
 
     fn evaluate(&mut self) {
@@ -177,6 +291,7 @@ impl<P: Platform> App<P> {
         let start = Instant::now();
         self.result = self.evaluator.evaluate(&self.doc);
         self.millis = start.elapsed().as_secs_f64() * 1e3;
+        self.show_outline();
         self.viewport.mesh = self.result.solid.as_ref().map(|s| Arc::new(DisplayMesh::new(s)));
     }
 
@@ -196,6 +311,18 @@ impl<P: Platform> App<P> {
                 let list: Vec<Value> = points.iter().map(|p| json!(p.map(pc_doc::number_to_json))).collect();
                 self.doc.with_field(*feature, "points", list.into()).map_err(join)
             }),
+            Target::Sketch { feature, id, field } => {
+                field::parse_number(text).ok_or_else(|| strings::not_a_number(text)).and_then(|n| {
+                    let set = self.doc.with_sketch(*feature, |s| s.set(id, field, pc_doc::number_to_json(n)));
+                    set.map_err(|refused| {
+                        let sketch = self.doc.sketch(*feature).expect("a sketch");
+                        if let (Some(editor), Refused::Conflicting(ids)) = (&mut self.editor, &refused) {
+                            editor.blamed.clone_from(ids);
+                        }
+                        strings::refused(sketch, &refused)
+                    })
+                })
+            }
         };
         match edited {
             Ok(doc) => {
@@ -218,16 +345,22 @@ impl<P: Platform> App<P> {
     pub(crate) fn select(&mut self, feature: usize) {
         self.use_drafts();
         self.selected = feature;
+        self.show_outline();
     }
 
-    pub(crate) fn delete_last(&mut self) {
-        self.apply(self.doc.without_last());
-        let count = self.doc.features().len();
-        self.drafts.retain(|target, _| match target {
-            Target::Name => true,
-            Target::Number { feature, .. } | Target::Points { feature } => *feature < count,
-        });
-        self.selected = self.selected.min(count - 1);
+    pub(crate) fn delete_selected(&mut self) {
+        // The positions of the other steps change.
+        self.drafts.retain(|target, _| *target == Target::Name);
+        if self.apply(self.doc.without(self.selected)) {
+            self.selected = self.doc.position(self.doc.root()).unwrap_or(0);
+            self.show_outline();
+        }
+    }
+
+    /// The solid a feature gives, whether or not it is the result.
+    pub(crate) fn bounds_of(&mut self, id: &str) -> Option<pc_geom::Aabb> {
+        let doc = self.doc.with_root(id).ok()?;
+        Some(self.evaluator.evaluate(&doc).solid?.bounds)
     }
 
     fn file_name(&self, extension: &str) -> String {
@@ -241,6 +374,7 @@ impl<P: Platform> App<P> {
         self.use_drafts();
         let text = self.doc.to_text();
         self.platform.download(&self.file_name("pcad"), "application/json", text.as_bytes());
+        self.saved = self.doc.clone();
         self.unsaved = false;
         self.platform.keep_copy(&text, false);
     }
@@ -299,12 +433,15 @@ impl<P: Platform> App<P> {
                 "target": camera.target, "yaw": camera.yaw, "pitch": camera.pitch, "height": camera.height,
             },
             "places": places,
+            "undo": self.undo.len(),
+            "redo": self.redo.len(),
+            "sketch": self.editor.as_ref().map(|e| e.snapshot(&self.viewport)),
         })
         .to_string()
     }
 }
 
-fn messages(problems: Vec<Diagnostic>) -> Vec<String> {
+pub(crate) fn messages(problems: Vec<Diagnostic>) -> Vec<String> {
     problems.into_iter().map(|p| p.message).collect()
 }
 

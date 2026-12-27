@@ -118,7 +118,7 @@ fn steps_can_be_added_and_removed() {
         Shape::Boolean { op: BooleanOp::Subtract, inputs: vec!["box1".into(), "cylinder1".into()] }
     );
     for _ in 0..20 {
-        doc = doc.without_last().expect("valid");
+        doc = doc.without(doc.features().len() - 1).expect("valid");
     }
     assert_eq!(doc, Document::default());
 }

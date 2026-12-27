@@ -354,7 +354,8 @@ impl Drag {
             pulls.extend([Pull { unknown: first(e), to: x }, Pull { unknown: first(e) + 1, to: y }]);
         }
         pulls.extend(radii.iter().map(|&(e, r)| Pull { unknown: first(e), to: r }));
-        let mut values = self.system.unknowns.read(&self.sketch);
+        let before = self.system.unknowns.read(&self.sketch);
+        let mut values = before.clone();
         for group in &self.system.groups {
             if pulls.iter().any(|p| group.unknowns.binary_search(&p.unknown).is_ok()) {
                 self.system.descend(group, &mut values, &pulls, 40);
@@ -365,6 +366,12 @@ impl Drag {
                     }
                 }
                 self.system.descend(group, &mut values, &[], 60);
+            }
+        }
+        // What only trembled in the last digits stays as it was.
+        for (value, old) in values.iter_mut().zip(before) {
+            if (*value - old).abs() <= 1e-12 * old.abs().max(1.0) {
+                *value = old;
             }
         }
         if !(self.system.worst(&values) <= SOLVED) {

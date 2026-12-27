@@ -195,12 +195,6 @@ impl Document {
             }
         })
     }
-
-    /// Removes the last feature. Nothing can depend on it, because inputs only name earlier features. The only
-    /// solid cannot be removed: a document without a root is not valid.
-    pub fn without_last(&self) -> Edited {
-        self.without(self.features.len() - 1)
-    }
 }
 
 fn is_second(version: Option<&Value>) -> bool {

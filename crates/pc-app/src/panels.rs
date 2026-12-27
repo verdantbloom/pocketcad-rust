@@ -2,6 +2,7 @@
 
 use egui::{Align, ComboBox, Frame, Grid, Id, Layout, Modal, Rect, Response, RichText, Ui, UiBuilder};
 use pc_doc::{BooleanOp, Document, FeatureType, Shape};
+use pc_sketch::Plane;
 use serde_json::json;
 
 use crate::app::Dialog;
@@ -14,7 +15,7 @@ const NUMBER_WIDTH: f32 = 90.0;
 const LICENCES_PAGE: &str = "licences.html";
 
 /// At most three decimals, without trailing zeros; very large and small values in powers of ten.
-fn show_number(x: f64) -> String {
+pub(crate) fn show_number(x: f64) -> String {
     if x != 0.0 && !(1e-3..1e9).contains(&x.abs()) {
         return format!("{x:.4e}");
     }
@@ -23,7 +24,7 @@ fn show_number(x: f64) -> String {
 }
 
 /// A label at the left of a fixed width, so that the fields after it line up.
-fn row_label(ui: &mut Ui, text: &str) {
+pub(crate) fn row_label(ui: &mut Ui, text: &str) {
     let size = egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_width(LABEL_WIDTH);
@@ -33,11 +34,11 @@ fn row_label(ui: &mut Ui, text: &str) {
 
 impl<P: Platform> App<P> {
     /// Remembers where a widget is, for tests.
-    fn note(&mut self, name: impl Into<String>, response: &Response) {
+    pub(crate) fn note(&mut self, name: impl Into<String>, response: &Response) {
         self.places.insert(name.into(), response.rect);
     }
 
-    fn button(&mut self, ui: &mut Ui, text: &str) -> bool {
+    pub(crate) fn button(&mut self, ui: &mut Ui, text: &str) -> bool {
         let response = ui.button(text);
         self.note(text, &response);
         response.clicked()
@@ -59,18 +60,34 @@ impl<P: Platform> App<P> {
                 self.export_stl();
             }
             ui.separator();
+            ui.add_enabled_ui(self.can_undo(), |ui| {
+                if self.button(ui, strings::UNDO) {
+                    self.undo();
+                }
+            });
+            ui.add_enabled_ui(self.can_redo(), |ui| {
+                if self.button(ui, strings::REDO) {
+                    self.redo();
+                }
+            });
+            ui.separator();
             if self.button(ui, strings::FIT) {
                 self.viewport.fit = true;
             }
-            ui.menu_button(strings::VIEW, |ui| {
-                for view in StandardView::ALL {
-                    if ui.button(view.name()).clicked() {
-                        self.viewport.camera.set_view(view);
-                        ui.close();
+            let turning = self.editor.is_none();
+            ui.add_enabled_ui(turning, |ui| {
+                ui.menu_button(strings::VIEW, |ui| {
+                    for view in StandardView::ALL {
+                        if ui.button(view.name()).clicked() {
+                            self.viewport.camera.set_view(view);
+                            ui.close();
+                        }
                     }
-                }
+                })
             });
-            ui.checkbox(&mut self.viewport.camera.perspective, strings::PERSPECTIVE);
+            let perspective =
+                egui::Checkbox::new(&mut self.viewport.camera.perspective, strings::PERSPECTIVE);
+            ui.add_enabled(turning, perspective);
             ui.separator();
             ui.label(strings::NAME);
             if self.names_hidden {
@@ -119,7 +136,7 @@ impl<P: Platform> App<P> {
         ui.scope_builder(UiBuilder::new().max_rect(view.shrink(12.0)), |ui| {
             Frame::popup(ui.style()).show(ui, |ui| {
                 for p in &self.result.problems {
-                    ui.colored_label(theme::error(ui.visuals()), &p.message);
+                    ui.colored_label(theme::error(ui.visuals()), self.words(&p.message));
                 }
             });
         });
@@ -129,13 +146,16 @@ impl<P: Platform> App<P> {
         ui.add_space(4.0);
         ui.heading(strings::FEATURES);
         let failed = |id: &str| self.result.problems.iter().any(|p| p.feature.as_deref() == Some(id));
-        let rows: Vec<(String, String, bool)> = self
+        let rows: Vec<(usize, String, String, bool)> = self
             .doc
             .features()
             .iter()
-            .map(|f| {
-                let mut text = format!("{}  {}", f.id, strings::feature_type(f.shape.feature_type()));
-                let state = if failed(&f.id) {
+            .enumerate()
+            .filter(|(i, _)| !self.in_pocket(*i))
+            .map(|(i, f)| {
+                let tool = self.doc.pocket(i).map(|pad| self.doc.features()[pad].id.as_str());
+                let mut text = format!("{}  {}", self.name(&f.id), self.kind(i));
+                let state = if failed(&f.id) || tool.is_some_and(failed) {
                     strings::FAILED
                 } else if self.result.blocked.contains(&f.id) {
                     strings::BLOCKED
@@ -146,10 +166,10 @@ impl<P: Platform> App<P> {
                 for mark in [root, state].into_iter().filter(|m| !m.is_empty()) {
                     text += &format!("  [{mark}]");
                 }
-                (f.id.clone(), text, !state.is_empty())
+                (i, f.id.clone(), text, !state.is_empty())
             })
             .collect();
-        for (index, (id, text, bad)) in rows.into_iter().enumerate() {
+        for (index, id, text, bad) in rows {
             let mut text = RichText::new(text);
             if bad {
                 text = text.color(theme::error(ui.visuals()));
@@ -168,28 +188,45 @@ impl<P: Platform> App<P> {
                     self.note(format!("add:{}", kind.as_str()), &response);
                     if response.clicked() {
                         self.use_drafts();
-                        self.apply(self.doc.with_new(kind));
-                        self.selected = self.doc.features().len() - 1;
+                        if self.apply(self.doc.with_new(kind)) {
+                            self.select(self.doc.features().len() - 1);
+                        }
                         ui.close();
                     }
                 }
             });
             self.note(strings::ADD, &menu.response);
-            ui.add_enabled_ui(self.doc.features().len() > 1, |ui| {
-                if self.button(ui, strings::DELETE_LAST) {
-                    self.delete_last();
+            let menu = ui.menu_button(strings::NEW_SKETCH, |ui| {
+                for plane in Plane::ALL {
+                    let response = ui.button(strings::plane(plane));
+                    self.note(format!("sketch:{}", plane.as_str()), &response);
+                    if response.clicked() {
+                        self.new_sketch(plane);
+                        ui.close();
+                    }
                 }
             });
+            self.note(strings::NEW_SKETCH, &menu.response);
+            let can = self.doc.can_remove(self.selected);
+            let delete = ui.add_enabled(can, egui::Button::new(strings::DELETE));
+            self.note(strings::DELETE, &delete);
+            if delete.on_disabled_hover_text(strings::NOT_DELETED).clicked() {
+                self.delete_selected();
+            }
         });
     }
 
     /// The field for `target`, showing its value from the document.
-    fn field(&mut self, ui: &mut Ui, target: &Target, width: f32) {
+    pub(crate) fn field(&mut self, ui: &mut Ui, target: &Target, width: f32) {
         let number = |feature: usize, path: &[&str]| self.number(feature, path);
         let (name, current) = match target {
             Target::Name => ("name".into(), self.doc.name().to_owned()),
             Target::Number { feature, path } => {
                 (path.join("."), number(*feature, path).map_or_else(String::new, field::number_text))
+            }
+            Target::Sketch { feature, id, field } => {
+                let value = self.sketch_number(*feature, id, field);
+                (format!("{id}.{field}"), value.map_or_else(String::new, field::number_text))
             }
             Target::Points { feature } => match &self.doc.features()[*feature].shape {
                 Shape::Extrude { points, .. } => ("points".into(), field::points_text(points)),
@@ -235,19 +272,43 @@ impl<P: Platform> App<P> {
     }
 
     fn number_row(&mut self, ui: &mut Ui, label: &str, path: &'static [&'static str], unit: &str) {
-        let target = Target::Number { feature: self.selected, path };
+        self.target_row(ui, label, &Target::Number { feature: self.selected, path }, unit);
+    }
+
+    pub(crate) fn target_row(&mut self, ui: &mut Ui, label: &str, target: &Target, unit: &str) {
         ui.horizontal(|ui| {
             row_label(ui, label);
-            self.field(ui, &target, NUMBER_WIDTH);
+            self.field(ui, target, NUMBER_WIDTH);
             ui.label(unit);
         });
-        field::show_problem(ui, &self.drafts, &target);
+        field::show_problem(ui, &self.drafts, target, self.names_hidden);
+    }
+
+    /// Is this step shown as part of the pocket after it?
+    fn in_pocket(&self, index: usize) -> bool {
+        self.doc.pocket(index + 1) == Some(index)
+    }
+
+    fn kind(&self, index: usize) -> &'static str {
+        if self.doc.pocket(index).is_some() {
+            return strings::POCKET;
+        }
+        strings::feature_type(self.doc.features()[index].shape.feature_type())
+    }
+
+    /// The two heights of a pad, named by where they go.
+    fn pad_rows(&mut self, ui: &mut Ui, pad: usize) {
+        let Shape::Pad { sketch, .. } = &self.doc.features()[pad].shape else { return };
+        let Some(sketch) = self.doc.position(sketch).and_then(|i| self.doc.sketch(i)) else { return };
+        let [up, down] = strings::directions(sketch.plane);
+        self.target_row(ui, up, &Target::Number { feature: pad, path: &["h"] }, "mm");
+        self.target_row(ui, down, &Target::Number { feature: pad, path: &["h2"] }, "mm");
     }
 
     pub(crate) fn properties(&mut self, ui: &mut Ui) {
         let feature = self.doc.features()[self.selected].clone();
         ui.add_space(4.0);
-        ui.heading(format!("{}  {}", feature.id, strings::feature_type(feature.shape.feature_type())));
+        ui.heading(format!("{}  {}", self.name(&feature.id), self.kind(self.selected)));
         ui.add_space(4.0);
         match &feature.shape {
             Shape::Box { .. } => {
@@ -269,7 +330,7 @@ impl<P: Platform> App<P> {
                 ui.label(strings::POINTS);
                 let target = Target::Points { feature: self.selected };
                 self.field(ui, &target, f32::INFINITY);
-                field::show_problem(ui, &self.drafts, &target);
+                field::show_problem(ui, &self.drafts, &target, self.names_hidden);
             }
             Shape::Transform { input, .. } => {
                 if let Some(id) = self.input_row(ui, strings::INPUT, input, &[]) {
@@ -284,11 +345,20 @@ impl<P: Platform> App<P> {
                 self.number_row(ui, "Y", &["rotate", "1"], "°");
                 self.number_row(ui, "Z", &["rotate", "2"], "°");
             }
+            Shape::Boolean { inputs, .. } if self.doc.pocket(self.selected).is_some() => {
+                self.pocket(ui, inputs);
+            }
             Shape::Boolean { op, inputs } => self.boolean(ui, *op, inputs),
-            Shape::Sketch(_) => {}
-            Shape::Pad { .. } => {
-                self.number_row(ui, "Height", &["h"], "mm");
-                self.number_row(ui, "Depth", &["h2"], "mm");
+            Shape::Sketch(sketch) => {
+                self.finished_sketch(ui, sketch);
+                return;
+            }
+            Shape::Pad { sketch, .. } => {
+                if let Some(id) = self.input_row(ui, strings::SKETCH, sketch, &[]) {
+                    self.apply(self.doc.with_field(self.selected, "sketch", id.into()));
+                }
+                self.pad_rows(ui, self.selected);
+                self.edit_sketch_button(ui, sketch);
             }
         }
         ui.add_space(8.0);
@@ -298,6 +368,28 @@ impl<P: Platform> App<P> {
             self.use_drafts();
             self.apply(self.doc.with_root(&feature.id));
         }
+    }
+
+    /// The way back to the sketch a pad is made from.
+    fn edit_sketch_button(&mut self, ui: &mut Ui, sketch: &str) {
+        if self.button(ui, strings::EDIT_SKETCH)
+            && let Some(index) = self.doc.position(sketch)
+        {
+            self.edit_sketch(index);
+        }
+    }
+
+    fn pocket(&mut self, ui: &mut Ui, inputs: &[String]) {
+        let Some(pad) = self.doc.pocket(self.selected) else { return };
+        let Shape::Pad { sketch, .. } = self.doc.features()[pad].shape.clone() else { return };
+        if let Some(id) = self.input_row(ui, strings::BASE, &inputs[0], &inputs[1..]) {
+            self.apply(self.doc.with_field(self.selected, "inputs", json!([id, inputs[1]])));
+        }
+        self.pad_rows(ui, pad);
+        if self.button(ui, strings::THROUGH) {
+            self.cut_through(pad, &inputs[0]);
+        }
+        self.edit_sketch_button(ui, &sketch);
     }
 
     fn boolean(&mut self, ui: &mut Ui, op: BooleanOp, inputs: &[String]) {
@@ -324,7 +416,7 @@ impl<P: Platform> App<P> {
         if !free.is_empty() {
             ui.menu_button(strings::ADD_INPUT, |ui| {
                 for id in free {
-                    if ui.button(&id).clicked() {
+                    if ui.button(self.name(&id)).clicked() {
                         changed.get_or_insert_with(|| inputs.to_vec()).push(id);
                         ui.close();
                     }
@@ -336,10 +428,15 @@ impl<P: Platform> App<P> {
         }
     }
 
-    /// Features the selected one may use and does not use yet: only earlier ones.
+    /// Features the selected one may use and does not use yet: only earlier ones, sketches for a pad and solids for
+    /// the others.
     fn free_inputs(&self, used: &[String]) -> Vec<String> {
-        let earlier = self.doc.features()[..self.selected].iter();
-        earlier.map(|f| &f.id).filter(|id| !used.contains(id)).cloned().collect()
+        let solid = !matches!(self.doc.features()[self.selected].shape, Shape::Pad { .. });
+        let earlier = self.doc.features()[..self.selected].iter().enumerate();
+        let fits = |i: usize, f: &pc_doc::Feature| {
+            f.shape.is_solid() == solid && !self.in_pocket(i) && !used.contains(&f.id)
+        };
+        earlier.filter(|(i, f)| fits(*i, f)).map(|(_, f)| f.id.clone()).collect()
     }
 
     /// Returns the new input when another one is picked.
@@ -347,10 +444,10 @@ impl<P: Platform> App<P> {
         let mut picked = None;
         ui.horizontal(|ui| {
             row_label(ui, label);
-            let combo = ComboBox::from_id_salt(label).selected_text(input).width(NUMBER_WIDTH);
+            let combo = ComboBox::from_id_salt(label).selected_text(self.name(input)).width(NUMBER_WIDTH);
             combo.show_ui(ui, |ui| {
                 for id in self.free_inputs(used) {
-                    if ui.selectable_label(id == input, &id).clicked() {
+                    if ui.selectable_label(id == input, self.name(&id)).clicked() {
                         picked = Some(id);
                     }
                 }
@@ -367,9 +464,9 @@ impl<P: Platform> App<P> {
             ui.set_max_width(440.0);
             match &dialog {
                 Dialog::Notice { title, lines } => {
-                    ui.heading(title);
+                    ui.heading(self.words(title));
                     for line in lines {
-                        ui.colored_label(theme::error(ui.visuals()), line);
+                        ui.colored_label(theme::error(ui.visuals()), self.words(line));
                     }
                 }
                 Dialog::Discard(_) => {
